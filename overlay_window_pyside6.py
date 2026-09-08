@@ -12,6 +12,10 @@ from PySide6.QtGui import QPainter, QColor, QBrush, QPen, QImage, QPixmap
 WH_MOUSE_LL = 14
 WM_RBUTTONDOWN = 0x0204
 WM_RBUTTONUP = 0x0205
+WM_XBUTTONDOWN = 0x020B
+WM_XBUTTONUP = 0x020C
+XBUTTON1 = 0x0001  # 鼠标侧键1（通常为"后退"）
+XBUTTON2 = 0x0002  # 鼠标侧键2（通常为"前进"）
 HC_ACTION = 0
 
 # 定义鼠标钩子结构
@@ -33,24 +37,40 @@ MOUSE_HOOK_CALLBACK = ctypes.CFUNCTYPE(
     ctypes.POINTER(MSLLHOOKSTRUCT)
 )
 
-# 全局右键回调函数：按下时触发 down 回调，松开时触发 up 回调（up 回调可为 None，
+# 全局按键回调函数：按下时触发 down 回调，松开时触发 up 回调（up 回调可为 None，
 # 用于"点击切换"模式；down+up 都设置时用于"按住显示/按住隐藏"模式）
 global_right_down_callback = None
 global_right_up_callback = None
+# 当前监听的鼠标按键："right" / "mouse_x1" / "mouse_x2"
+global_trigger_button = "right"
 
 # 保存回调函数引用，防止被垃圾回收
 mouse_hook_callback_ref = None
 
 def mouse_hook_proc(nCode, wParam, lParam):
     """鼠标钩子回调函数"""
-    global global_right_down_callback, global_right_up_callback
+    global global_right_down_callback, global_right_up_callback, global_trigger_button
 
     try:
         if nCode >= 0:
+            is_down = is_up = False
+            button = global_trigger_button
+
+            if button == "right":
+                is_down = wParam == WM_RBUTTONDOWN
+                is_up = wParam == WM_RBUTTONUP
+            elif button in ("mouse_x1", "mouse_x2") and wParam in (WM_XBUTTONDOWN, WM_XBUTTONUP):
+                # 具体是侧键1还是侧键2，由 mouseData 的高位字（HIWORD）区分
+                xbutton = (lParam.contents.mouseData >> 16) & 0xFFFF
+                target = XBUTTON1 if button == "mouse_x1" else XBUTTON2
+                if xbutton == target:
+                    is_down = wParam == WM_XBUTTONDOWN
+                    is_up = wParam == WM_XBUTTONUP
+
             # 使用 QTimer 延迟执行，避免在钩子回调中直接调用
-            if wParam == WM_RBUTTONDOWN and global_right_down_callback:
+            if is_down and global_right_down_callback:
                 QTimer.singleShot(0, global_right_down_callback)
-            elif wParam == WM_RBUTTONUP and global_right_up_callback:
+            elif is_up and global_right_up_callback:
                 QTimer.singleShot(0, global_right_up_callback)
 
         # 继续传递事件（不拦截）
@@ -58,6 +78,126 @@ def mouse_hook_proc(nCode, wParam, lParam):
     except:
         # 出错时继续传递事件
         return ctypes.windll.user32.CallNextHookEx(mouse_hook, nCode, wParam, lParam)
+
+
+# XInput 手柄按键相关（Windows 没有像鼠标/键盘那样的全局钩子机制，
+# 只能通过轮询 XInputGetState 读取按键状态，检测按下/松开的边沿变化）
+class XINPUT_GAMEPAD(ctypes.Structure):
+    _fields_ = [
+        ("wButtons", ctypes.c_ushort),
+        ("bLeftTrigger", ctypes.c_ubyte),
+        ("bRightTrigger", ctypes.c_ubyte),
+        ("sThumbLX", ctypes.c_short),
+        ("sThumbLY", ctypes.c_short),
+        ("sThumbRX", ctypes.c_short),
+        ("sThumbRY", ctypes.c_short),
+    ]
+
+class XINPUT_STATE(ctypes.Structure):
+    _fields_ = [
+        ("dwPacketNumber", ctypes.c_ulong),
+        ("Gamepad", XINPUT_GAMEPAD),
+    ]
+
+# wButtons 位掩码（不含 LT/RT，二者是模拟量，通过 bLeftTrigger/bRightTrigger 判断阈值）
+GAMEPAD_BUTTON_MASKS = {
+    "gamepad_dpad_up": 0x0001,
+    "gamepad_dpad_down": 0x0002,
+    "gamepad_dpad_left": 0x0004,
+    "gamepad_dpad_right": 0x0008,
+    "gamepad_start": 0x0010,
+    "gamepad_back": 0x0020,
+    "gamepad_ls": 0x0040,
+    "gamepad_rs": 0x0080,
+    "gamepad_lb": 0x0100,
+    "gamepad_rb": 0x0200,
+    "gamepad_a": 0x1000,
+    "gamepad_b": 0x2000,
+    "gamepad_x": 0x4000,
+    "gamepad_y": 0x8000,
+}
+GAMEPAD_TRIGGER_THRESHOLD = 100  # bLeftTrigger/bRightTrigger 取值 0-255，超过此值视为按下
+
+_xinput_dll = None
+
+def _get_xinput_dll():
+    """加载 XInput 动态库，按新到旧尝试几个可能存在的版本，全部失败返回 None（如系统无手柄驱动）。"""
+    global _xinput_dll
+    if _xinput_dll is None:
+        for name in ("xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll"):
+            try:
+                _xinput_dll = ctypes.windll.LoadLibrary(name)
+                break
+            except OSError:
+                continue
+    return _xinput_dll
+
+def _read_gamepad_state(user_index=0):
+    """读取 0 号手柄状态，返回 (wButtons, bLeftTrigger, bRightTrigger)；手柄未连接或读取失败返回 None。"""
+    dll = _get_xinput_dll()
+    if not dll:
+        return None
+    state = XINPUT_STATE()
+    if dll.XInputGetState(user_index, ctypes.byref(state)) != 0:  # 非 ERROR_SUCCESS
+        return None
+    gamepad = state.Gamepad
+    return (gamepad.wButtons, gamepad.bLeftTrigger, gamepad.bRightTrigger)
+
+
+class GamepadButtonPoller:
+    """通过定时轮询 XInput 检测手柄按键按下/松开的边沿变化，触发 down/up 回调。"""
+
+    def __init__(self, interval_ms=30):
+        self.timer = QTimer()
+        self.timer.timeout.connect(self._poll)
+        self.interval_ms = interval_ms
+        self.button = None
+        self.down_callback = None
+        self.up_callback = None
+        self._pressed = False
+
+    def start(self, button, down_callback, up_callback=None):
+        """开始监听指定按键。若已在监听同一按键和回调，直接跳过，避免重复重装。"""
+        if self.timer.isActive() and self.button == button and \
+                self.down_callback == down_callback and self.up_callback == up_callback:
+            return
+        self.button = button
+        self.down_callback = down_callback
+        self.up_callback = up_callback
+        self._pressed = False
+        self.timer.start(self.interval_ms)
+
+    def stop(self):
+        self.timer.stop()
+        self.button = None
+        self.down_callback = None
+        self.up_callback = None
+        self._pressed = False
+
+    def _poll(self):
+        if not self.button:
+            return
+        state = _read_gamepad_state(0)
+        if state is None:
+            return
+        w_buttons, left_trigger, right_trigger = state
+
+        if self.button == "gamepad_lt":
+            is_pressed = left_trigger >= GAMEPAD_TRIGGER_THRESHOLD
+        elif self.button == "gamepad_rt":
+            is_pressed = right_trigger >= GAMEPAD_TRIGGER_THRESHOLD
+        else:
+            mask = GAMEPAD_BUTTON_MASKS.get(self.button, 0)
+            is_pressed = bool(w_buttons & mask)
+
+        if is_pressed and not self._pressed:
+            self._pressed = True
+            if self.down_callback:
+                self.down_callback()
+        elif not is_pressed and self._pressed:
+            self._pressed = False
+            if self.up_callback:
+                self.up_callback()
 
 
 class OverlayWindow(QWidget):
@@ -73,7 +213,10 @@ class OverlayWindow(QWidget):
         
         # 右键回调函数
         self.right_click_callback = None
-        
+
+        # 手柄按键轮询器（懒创建，仅在启用手柄触发时才需要）
+        self.gamepad_poller = None
+
         # 设置窗口属性
         self.setWindowFlags(
             Qt.FramelessWindowHint |  # 无边框
@@ -517,21 +660,23 @@ class OverlayWindow(QWidget):
             painter.fillRect(text_rect.adjusted(-5, -5, 5, 5), QColor(0, 0, 0, 128))
             painter.drawText(10, 10, hint_text)
     
-    def register_global_mouse_hook(self, down_callback, up_callback=None):
+    def register_global_mouse_hook(self, down_callback, up_callback=None, button="right"):
         """注册全局鼠标钩子。
 
-        down_callback: 右键按下时触发。
-        up_callback: 右键松开时触发，可为 None（"点击切换"模式不需要）。
+        down_callback: 按键按下时触发。
+        up_callback: 按键松开时触发，可为 None（"点击切换"模式不需要）。
+        button: 监听哪个鼠标按键，"right"（右键）/ "mouse_x1"（侧键1）/ "mouse_x2"（侧键2）。
         若钩子已注册，会先自动注销再重新安装，避免重复调用导致回调堆叠。
 
-        若钩子已经用同一组回调注册过，直接跳过重装。这是必要的防御：
+        若钩子已经用同一组回调和按键注册过，直接跳过重装。这是必要的防御：
         "按住显示/隐藏"模式下 down_callback 本身可能再次调用到这里（例如
-        show_crosshair 内部逻辑变化），若在右键仍被按住期间反复卸载/安装
+        show_crosshair 内部逻辑变化），若在按键仍被按住期间反复卸载/安装
         底层鼠标钩子，会触发系统级联回调导致钩子越装越快直至程序崩溃。
         """
-        global global_right_down_callback, global_right_up_callback, mouse_hook, mouse_hook_callback_ref
+        global global_right_down_callback, global_right_up_callback, global_trigger_button, mouse_hook, mouse_hook_callback_ref
         try:
-            if mouse_hook and global_right_down_callback == down_callback and global_right_up_callback == up_callback:
+            if mouse_hook and global_right_down_callback == down_callback and \
+                    global_right_up_callback == up_callback and global_trigger_button == button:
                 return
 
             self.unregister_global_mouse_hook()
@@ -539,6 +684,7 @@ class OverlayWindow(QWidget):
             # 设置全局回调
             global_right_down_callback = down_callback
             global_right_up_callback = up_callback
+            global_trigger_button = button
             self.right_click_callback = down_callback
 
             # 创建回调函数并保存引用
@@ -554,9 +700,9 @@ class OverlayWindow(QWidget):
             )
 
             if mouse_hook:
-                print("全局右键钩子已注册")
+                print(f"全局鼠标钩子已注册（按键: {button}）")
             else:
-                print("注册全局右键钩子失败")
+                print("注册全局鼠标钩子失败")
 
         except Exception as e:
             print(f"注册全局鼠标钩子出错: {e}")
@@ -569,9 +715,25 @@ class OverlayWindow(QWidget):
             if mouse_hook:
                 ctypes.windll.user32.UnhookWindowsHookEx(mouse_hook)
                 mouse_hook = None
-                print("全局右键功能已注销")
+                print("全局鼠标钩子已注销")
             global_right_down_callback = None
             global_right_up_callback = None
             self.right_click_callback = None
         except Exception as e:
             print(f"注销全局鼠标钩子出错:{e}")
+
+    def register_gamepad_hook(self, button, down_callback, up_callback=None):
+        """开始轮询监听指定的手柄按键。
+
+        button: 手柄按键标识，如 "gamepad_a"、"gamepad_lt"、"gamepad_dpad_up" 等，
+        取值见 overlay_window_pyside6.GAMEPAD_BUTTON_MASKS（LT/RT 除外，二者按模拟量阈值判断）。
+        down_callback/up_callback 语义与 register_global_mouse_hook 相同。
+        """
+        if self.gamepad_poller is None:
+            self.gamepad_poller = GamepadButtonPoller()
+        self.gamepad_poller.start(button, down_callback, up_callback)
+
+    def unregister_gamepad_hook(self):
+        """停止手柄按键轮询。"""
+        if self.gamepad_poller is not None:
+            self.gamepad_poller.stop()

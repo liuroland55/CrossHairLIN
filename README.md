@@ -16,9 +16,9 @@ Mainly for games without a built-in crosshair, or for players who want to custom
 - **Custom image**: import your own crosshair image with scale and opacity control
 - **Preset management**: save multiple configs and switch between them; stored in `%APPDATA%/CrosshairApp/`
 - **Global hotkey**: register a global hotkey to toggle crosshair visibility in-game
-- **Global right-click toggle** (optional): uses a low-level mouse hook so right-clicking anywhere toggles the crosshair. Note: this intercepts the global right-click, which is disruptive for normal use — enable only when needed
+- **Button toggle crosshair** (optional): besides right-click, you can also trigger it with mouse side buttons 1/2 (back/forward) or a gamepad button (A/B/X/Y, LB/RB, LT/RT, Back/Start, L3/R3, D-pad) — click-to-toggle, hold-to-show, or hold-to-hide, your choice. Note: mouse buttons use a global hook and respond to clicks anywhere, so enable only when needed
 - **Auto topmost on fullscreen** (optional): when the foreground switches to a fullscreen window (e.g. a borderless-fullscreen game), the crosshair is automatically brought back to the top via `SetWindowPos`, so you don't have to reset it manually. Note: does not work for D3D exclusive fullscreen (that's hardware-level display takeover)
-- **System tray**: can minimize to the tray and run in the background
+- **System tray**: can minimize to the tray and run in the background, and can also start directly in the tray on launch
 - **Bilingual UI**: Chinese / English
 
 ## Requirements
@@ -59,10 +59,10 @@ Crosshair/
 ├── config_ui_pyside6.py        # Main UI (config window)
 ├── overlay_window_pyside6.py   # Overlay (crosshair rendering + mouse hook)
 ├── border_settings_dialog.py   # Border settings dialog
-├── build_v3.1.0.py             # PyInstaller build script (with UPX)
+├── build_v3.2.0.py             # PyInstaller build script (with UPX)
 ├── requirements.txt            # Dependencies
 ├── FAV/                        # App icon assets (favicon_1024.png, app.ico, ...)
-├── 小林の准星.exe              # Prebuilt executable (v3.1.0, built via build_v3.1.0.py)
+├── 小林の准星.exe              # Prebuilt executable (v3.2.0, built via build_v3.2.0.py)
 ```
 
 ## How It Works
@@ -75,7 +75,7 @@ Two key pieces:
 
 Earlier experiments tried Tkinter, PyGame, the Win32 API, and PyQt5 before settling on PySide6 — mainly because its `WindowTransparentForInput` is native and the most reliable for click-through, with good rendering quality.
 
-The global hotkey uses Windows `RegisterHotKey`. The global right-click uses a low-level mouse hook (`WH_MOUSE_LL`) installed via `SetWindowsHookEx`. Auto topmost on fullscreen uses `SetWindowPos` with `HWND_TOPMOST`.
+The global hotkey uses Windows `RegisterHotKey`. Mouse buttons (right-click/side buttons) use a low-level mouse hook (`WH_MOUSE_LL`) installed via `SetWindowsHookEx`. Gamepad buttons are detected by polling `XInputGetState` for press/release edges. Auto topmost on fullscreen uses `SetWindowPos` with `HWND_TOPMOST`.
 
 ## Config Files
 
@@ -84,12 +84,17 @@ Configs are stored under `%APPDATA%/CrosshairApp/`, one JSON file per preset. Th
 ## Build
 
 ```bash
-python build_v3.1.0.py
+python build_v3.2.0.py
 ```
 
 This script packages the app into a single-file exe with PyInstaller, then compresses it with UPX (UPX is auto-downloaded if missing). The output is a release folder and a zip.
 
 ## Version History
+
+### v3.2.0
+- New: "Start minimized to tray" option, next to "Minimize to system tray" — when enabled, the app skips showing the main window on launch and goes straight to the tray
+- "Button toggle crosshair" now supports more trigger buttons: besides right-click, you can pick mouse side buttons 1/2 (back/forward), or a gamepad button (A/B/X/Y, LB/RB, LT/RT, Back/Start, L3/R3, D-pad)
+- Gamepad buttons are detected via XInput polling; mouse side buttons reuse the existing global mouse hook — both work with all three modes (click-to-toggle / hold-to-show / hold-to-hide)
 
 ### v3.1.0
 - New: "Hold right-click to toggle" mode — alongside the existing click-to-toggle, you can now choose "Hold to show" or "Hold to hide"

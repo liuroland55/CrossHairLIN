@@ -20,7 +20,7 @@ def main():
         
         # 设置应用程序信息
         app.setApplicationName("小林の准星")
-        app.setApplicationVersion("3.1.0")
+        app.setApplicationVersion("3.2.0")
         app.setOrganizationName("林晓CCC")
 
         # 设置应用程序图标（使用 FAV 中的高分辨率图标）
@@ -32,9 +32,10 @@ def main():
         # app.setAttribute(Qt.AA_EnableHighDpiScaling)  # 已弃用
         # app.setAttribute(Qt.AA_UseHighDpiPixmaps)    # 已弃用
         
-        # 创建并显示主窗口
+        # 创建主窗口；若启用了"打开时启动到托盘"，则不显示主窗口，直接进入系统托盘
         main_window = ConfigUI()
-        main_window.show()
+        if not main_window.config.get("start_to_tray", False):
+            main_window.show()
         
         # 运行应用程序
         sys.exit(app.exec())

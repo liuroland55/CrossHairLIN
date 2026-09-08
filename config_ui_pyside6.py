@@ -34,7 +34,7 @@ MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 
 # 应用版本号（窗口标题等处统一引用）
-APP_VERSION = "3.1.0"
+APP_VERSION = "3.2.0"
 
 
 def resource_path(relative_path):
@@ -168,12 +168,32 @@ class ConfigUI(QMainWindow):
                 "image_path": "图片路径:",
                 "image_scale": "图片缩放:",
                 "no_image": "未选择图片",
-                "right_click_toggle": "右键切换准星",
-                "right_click_warning": "启用后将拦截全局右键",
+                "right_click_toggle": "按键切换准星",
+                "right_click_warning": "启用后所选按键将在全局范围内触发准星切换，请选择不常用的按键",
                 "right_click_mode_click": "点击切换",
                 "right_click_mode_hold_show": "按住显示",
                 "right_click_mode_hold_hide": "按住隐藏",
+                "trigger_button_right": "鼠标右键",
+                "trigger_button_mouse_x1": "鼠标侧键1(后退)",
+                "trigger_button_mouse_x2": "鼠标侧键2(前进)",
+                "trigger_button_gamepad_a": "手柄 A",
+                "trigger_button_gamepad_b": "手柄 B",
+                "trigger_button_gamepad_x": "手柄 X",
+                "trigger_button_gamepad_y": "手柄 Y",
+                "trigger_button_gamepad_lb": "手柄 LB",
+                "trigger_button_gamepad_rb": "手柄 RB",
+                "trigger_button_gamepad_lt": "手柄 LT",
+                "trigger_button_gamepad_rt": "手柄 RT",
+                "trigger_button_gamepad_back": "手柄 Back",
+                "trigger_button_gamepad_start": "手柄 Start",
+                "trigger_button_gamepad_ls": "手柄 L3(左摇杆键)",
+                "trigger_button_gamepad_rs": "手柄 R3(右摇杆键)",
+                "trigger_button_gamepad_dpad_up": "手柄 方向键↑",
+                "trigger_button_gamepad_dpad_down": "手柄 方向键↓",
+                "trigger_button_gamepad_dpad_left": "手柄 方向键←",
+                "trigger_button_gamepad_dpad_right": "手柄 方向键→",
                 "minimize_to_tray": "关闭到系统托盘",
+                "start_to_tray": "打开时启动到托盘",
                 "info_text": "1. 选择预设并自定义参数\n2. 点击显示准星\n3. 记得保存！\n4. 目前暂不支持全屏游戏使用，建议使用无边框",
                 "auto_topmost_on_fullscreen": "全屏时自动置顶",
                 "auto_topmost_hint": "检测到游戏全屏窗口时自动重置准星到最顶层",
@@ -270,12 +290,32 @@ class ConfigUI(QMainWindow):
                 "image_path": "Image Path:",
                 "image_scale": "Image Scale:",
                 "no_image": "No Image Selected",
-                "right_click_toggle": "Right click toggle crosshair",
-                "right_click_warning": "Will intercept global right click after enabling",
+                "right_click_toggle": "Button toggle crosshair",
+                "right_click_warning": "The selected button will trigger the crosshair globally after enabling; pick one you don't use often",
                 "right_click_mode_click": "Click to toggle",
                 "right_click_mode_hold_show": "Hold to show",
                 "right_click_mode_hold_hide": "Hold to hide",
+                "trigger_button_right": "Right Click",
+                "trigger_button_mouse_x1": "Mouse Side 1 (Back)",
+                "trigger_button_mouse_x2": "Mouse Side 2 (Forward)",
+                "trigger_button_gamepad_a": "Gamepad A",
+                "trigger_button_gamepad_b": "Gamepad B",
+                "trigger_button_gamepad_x": "Gamepad X",
+                "trigger_button_gamepad_y": "Gamepad Y",
+                "trigger_button_gamepad_lb": "Gamepad LB",
+                "trigger_button_gamepad_rb": "Gamepad RB",
+                "trigger_button_gamepad_lt": "Gamepad LT",
+                "trigger_button_gamepad_rt": "Gamepad RT",
+                "trigger_button_gamepad_back": "Gamepad Back",
+                "trigger_button_gamepad_start": "Gamepad Start",
+                "trigger_button_gamepad_ls": "Gamepad L3 (Left Stick)",
+                "trigger_button_gamepad_rs": "Gamepad R3 (Right Stick)",
+                "trigger_button_gamepad_dpad_up": "Gamepad D-Pad Up",
+                "trigger_button_gamepad_dpad_down": "Gamepad D-Pad Down",
+                "trigger_button_gamepad_dpad_left": "Gamepad D-Pad Left",
+                "trigger_button_gamepad_dpad_right": "Gamepad D-Pad Right",
                 "minimize_to_tray": "Minimize to system tray",
+                "start_to_tray": "Start minimized to tray",
                 "info_text": "1. Select preset and customize parameters\n2. Click Show Crosshair\n3. Remember to save!\n4. Not support fullscreen games currently, suggest using borderless window",
                 "auto_topmost_on_fullscreen": "Auto topmost on fullscreen",
                 "auto_topmost_hint": "Automatically bring crosshair to top when a fullscreen window is detected",
@@ -327,8 +367,10 @@ class ConfigUI(QMainWindow):
             "position": {"x": "center", "y": "center"},
             "hotkey": "",
             "minimize_to_tray": False,
+            "start_to_tray": False,
             "right_click_shortcut": False,
             "right_click_mode": "click",
+            "right_click_trigger": "right",
             "enable_border": False,
             "border_thickness": 1,
             "border_color": "#000000",
@@ -769,7 +811,8 @@ class ConfigUI(QMainWindow):
         
         main_layout.addWidget(self.settings_group)
         
-        # 右键快捷键单独一行（勾选框 + 模式下拉框，避免和下面一行挤在一起导致文字被压缩）
+        # 按键切换准星单独一行（勾选框 + 触发按键下拉框 + 触发模式下拉框，
+        # 避免和下面一行挤在一起导致文字被压缩）
         right_click_layout = QHBoxLayout()
         self.right_click_checkbox = QCheckBox(self.t("right_click_toggle"))
         self.right_click_checkbox.setChecked(self.config.get("right_click_shortcut", False))
@@ -777,8 +820,18 @@ class ConfigUI(QMainWindow):
         self.right_click_checkbox.setToolTip(self.t("right_click_warning"))
         right_click_layout.addWidget(self.right_click_checkbox)
 
-        # 右键模式选择：点击切换 / 按住显示 / 按住隐藏
+        # 触发按键选择：鼠标右键 / 鼠标侧键1&2 / 手柄各按键
+        self.trigger_button_combo = QComboBox()
+        self.trigger_button_combo.setMaximumWidth(150)
+        self._populate_trigger_button_combo()
+        self._set_trigger_button_combo_value(self.config.get("right_click_trigger", "right"))
+        self.trigger_button_combo.currentIndexChanged.connect(self.on_trigger_button_changed)
+        self.trigger_button_combo.setVisible(self.config.get("right_click_shortcut", False))
+        right_click_layout.addWidget(self.trigger_button_combo)
+
+        # 触发模式选择：点击切换 / 按住显示 / 按住隐藏
         self.right_click_mode_combo = QComboBox()
+        self.right_click_mode_combo.setMaximumWidth(100)
         self._populate_right_click_mode_combo()
         self._set_right_click_mode_combo_value(self.config.get("right_click_mode", "click"))
         self.right_click_mode_combo.currentIndexChanged.connect(self.on_right_click_mode_changed)
@@ -788,12 +841,17 @@ class ConfigUI(QMainWindow):
         right_click_layout.addStretch()
         main_layout.addLayout(right_click_layout)
 
-        # 关闭到托盘 / 全屏置顶 两个选项同一行
+        # 关闭到托盘 / 打开时启动到托盘 / 全屏置顶 三个选项同一行
         options_layout = QHBoxLayout()
         self.minimize_to_tray_checkbox = QCheckBox(self.t("minimize_to_tray"))
         self.minimize_to_tray_checkbox.setChecked(self.config.get("minimize_to_tray", False))
         self.minimize_to_tray_checkbox.stateChanged.connect(self.on_minimize_to_tray_changed)
         options_layout.addWidget(self.minimize_to_tray_checkbox)
+
+        self.start_to_tray_checkbox = QCheckBox(self.t("start_to_tray"))
+        self.start_to_tray_checkbox.setChecked(self.config.get("start_to_tray", False))
+        self.start_to_tray_checkbox.stateChanged.connect(self.on_start_to_tray_changed)
+        options_layout.addWidget(self.start_to_tray_checkbox)
 
         self.auto_topmost_checkbox = QCheckBox(self.t("auto_topmost_on_fullscreen"))
         self.auto_topmost_checkbox.setChecked(self.config.get("auto_topmost_on_fullscreen", False))
@@ -874,8 +932,8 @@ class ConfigUI(QMainWindow):
         # 初始化快捷键
         self.setup_hotkey_shortcut()
         
-        # 如果配置启用，初始化系统托盘
-        if self.config.get("minimize_to_tray", False):
+        # 如果配置启用（关闭到托盘 或 打开时启动到托盘），初始化系统托盘
+        if self.config.get("minimize_to_tray", False) or self.config.get("start_to_tray", False):
             self.setup_system_tray()
         
     def setup_fonts(self):
@@ -1159,6 +1217,7 @@ class ConfigUI(QMainWindow):
                 self._apply_right_click_hook()
             else:
                 self.overlay_window.unregister_global_mouse_hook()
+                self.overlay_window.unregister_gamepad_hook()
 
         # 应用全屏自动置顶设置
         if hasattr(self.overlay_window, 'set_auto_topmost_on_fullscreen'):
@@ -1272,17 +1331,65 @@ class ConfigUI(QMainWindow):
         value = self.right_click_mode_combo.currentData()
         return value if value is not None else "click"
 
+    # 触发按键值列表（顺序即下拉框显示顺序）；显示文本由语言字符串 trigger_button_<value> 提供
+    # gamepad_ 前缀的项通过 XInput 轮询实现，其余项通过全局鼠标钩子实现
+    TRIGGER_BUTTON_VALUES = [
+        "right", "mouse_x1", "mouse_x2",
+        "gamepad_a", "gamepad_b", "gamepad_x", "gamepad_y",
+        "gamepad_lb", "gamepad_rb", "gamepad_lt", "gamepad_rt",
+        "gamepad_back", "gamepad_start", "gamepad_ls", "gamepad_rs",
+        "gamepad_dpad_up", "gamepad_dpad_down", "gamepad_dpad_left", "gamepad_dpad_right",
+    ]
+
+    def _populate_trigger_button_combo(self):
+        """按当前语言填充触发按键下拉框：显示翻译文本，itemData 存储实际按键值。"""
+        for value in self.TRIGGER_BUTTON_VALUES:
+            self.trigger_button_combo.addItem(self.t(f"trigger_button_{value}"), value)
+
+    def _refresh_trigger_button_combo_texts(self):
+        """语言切换时刷新触发按键下拉框各项的显示文本，保持选中值不变。"""
+        for i in range(self.trigger_button_combo.count()):
+            value = self.trigger_button_combo.itemData(i)
+            self.trigger_button_combo.setItemText(i, self.t(f"trigger_button_{value}"))
+
+    def _set_trigger_button_combo_value(self, value):
+        """根据实际按键值选中对应下拉项。"""
+        index = self.trigger_button_combo.findData(value)
+        if index < 0:
+            index = 0
+        self.trigger_button_combo.setCurrentIndex(index)
+
+    def _get_trigger_button_combo_value(self):
+        """获取当前选中的实际触发按键值（而非显示文本）。"""
+        value = self.trigger_button_combo.currentData()
+        return value if value is not None else "right"
+
     def _apply_right_click_hook(self):
-        """根据当前右键模式，向 overlay 注册对应的全局鼠标钩子回调（自身具备幂等性，可安全重复调用）。"""
+        """根据当前触发按键与模式，向 overlay 注册对应的全局钩子回调（自身具备幂等性，可安全重复调用）。
+
+        触发按键分两类实现方式，二者互斥，切换时需先卸载另一种：
+        - 鼠标按键（右键/侧键1/侧键2）：全局鼠标钩子（register_global_mouse_hook）
+        - 手柄按键：XInput 轮询（register_gamepad_hook）
+        """
         if not self.overlay_window:
             return
+        trigger = self.config.get("right_click_trigger", "right")
         mode = self.config.get("right_click_mode", "click")
+        is_gamepad = trigger.startswith("gamepad_")
+
         if mode == "hold_show":
-            self.overlay_window.register_global_mouse_hook(self.show_crosshair, self.hide_crosshair)
+            down, up = self.show_crosshair, self.hide_crosshair
         elif mode == "hold_hide":
-            self.overlay_window.register_global_mouse_hook(self.hide_crosshair, self.show_crosshair)
+            down, up = self.hide_crosshair, self.show_crosshair
         else:
-            self.overlay_window.register_global_mouse_hook(self.toggle_crosshair)
+            down, up = self.toggle_crosshair, None
+
+        if is_gamepad:
+            self.overlay_window.unregister_global_mouse_hook()
+            self.overlay_window.register_gamepad_hook(trigger, down, up)
+        else:
+            self.overlay_window.unregister_gamepad_hook()
+            self.overlay_window.register_global_mouse_hook(down, up, trigger)
 
     def on_shape_changed(self, shape):
         """形状改变事件"""
@@ -1611,23 +1718,33 @@ class ConfigUI(QMainWindow):
             self.toggle_crosshair()
     
     def on_right_click_changed(self, state):
-        """右键快捷键选项改变"""
+        """按键切换准星选项改变"""
         self.config["right_click_shortcut"] = (state == Qt.CheckState.Checked.value)
         self.save_config()
+        self.trigger_button_combo.setVisible(self.config["right_click_shortcut"])
         self.right_click_mode_combo.setVisible(self.config["right_click_shortcut"])
 
-        # 注册或注销全局鼠标钩子
+        # 注册或注销全局钩子（鼠标按键或手柄按键）
         if self.overlay_window:
             if self.config["right_click_shortcut"]:
                 self._apply_right_click_hook()
             else:
                 self.overlay_window.unregister_global_mouse_hook()
+                self.overlay_window.unregister_gamepad_hook()
+
+    def on_trigger_button_changed(self, index):
+        """触发按键改变（鼠标右键 / 鼠标侧键1&2 / 手柄各按键）"""
+        self.config["right_click_trigger"] = self._get_trigger_button_combo_value()
+        self.save_config()
+        # 若按键切换功能当前已启用，立即用新按键重新注册钩子
+        if self.config.get("right_click_shortcut", False):
+            self._apply_right_click_hook()
 
     def on_right_click_mode_changed(self, index):
-        """右键模式改变（点击切换 / 按住显示 / 按住隐藏）"""
+        """触发模式改变（点击切换 / 按住显示 / 按住隐藏）"""
         self.config["right_click_mode"] = self._get_right_click_mode_value()
         self.save_config()
-        # 若右键功能当前已启用，立即用新模式重新注册钩子
+        # 若按键切换功能当前已启用，立即用新模式重新注册钩子
         if self.config.get("right_click_shortcut", False):
             self._apply_right_click_hook()
 
@@ -1635,16 +1752,30 @@ class ConfigUI(QMainWindow):
         """关闭到托盘选项改变"""
         self.config["minimize_to_tray"] = (state == Qt.CheckState.Checked.value)
         self.save_config()
-        
-        # 根据设置初始化或移除系统托盘
+
+        # 根据设置初始化或移除系统托盘（若"打开时启动到托盘"仍启用则保留托盘图标）
         if self.config["minimize_to_tray"]:
             if self.tray_icon is None:
                 self.setup_system_tray()
         else:
-            if self.tray_icon is not None:
+            if self.tray_icon is not None and not self.config.get("start_to_tray", False):
                 self.tray_icon.hide()
                 self.tray_icon = None
-    
+
+    def on_start_to_tray_changed(self, state):
+        """打开时启动到托盘选项改变"""
+        self.config["start_to_tray"] = (state == Qt.CheckState.Checked.value)
+        self.save_config()
+
+        # 根据设置初始化或移除系统托盘（若"关闭到托盘"仍启用则保留托盘图标）
+        if self.config["start_to_tray"]:
+            if self.tray_icon is None:
+                self.setup_system_tray()
+        else:
+            if self.tray_icon is not None and not self.config.get("minimize_to_tray", False):
+                self.tray_icon.hide()
+                self.tray_icon = None
+
     def on_auto_topmost_changed(self, state):
         """全屏自动置顶选项改变"""
         self.config["auto_topmost_on_fullscreen"] = (state == Qt.CheckState.Checked.value)
@@ -1671,6 +1802,7 @@ class ConfigUI(QMainWindow):
         self.unregister_global_hotkey()
         if self.overlay_window:
             self.overlay_window.unregister_global_mouse_hook()
+            self.overlay_window.unregister_gamepad_hook()
             self.overlay_window.close()
         if self.tray_icon:
             self.tray_icon.hide()
@@ -1736,7 +1868,8 @@ class ConfigUI(QMainWindow):
         self.language_combo.blockSignals(True)
         self.control_opacity_slider.blockSignals(True)
         self.right_click_mode_combo.blockSignals(True)
-        
+        self.trigger_button_combo.blockSignals(True)
+
         try:
             # 更新静态标签和标题
             self.title_label.setText(self.t("title"))
@@ -1784,11 +1917,16 @@ class ConfigUI(QMainWindow):
             
             # 更新按钮和复选框文本
             self.right_click_checkbox.setText(self.t("right_click_toggle"))
+            self.right_click_checkbox.setToolTip(self.t("right_click_warning"))
             self.right_click_checkbox.setChecked(self.config.get("right_click_shortcut", False))
+            self._refresh_trigger_button_combo_texts()
+            self._set_trigger_button_combo_value(self.config.get("right_click_trigger", "right"))
+            self.trigger_button_combo.setVisible(self.config.get("right_click_shortcut", False))
             self._refresh_right_click_mode_combo_texts()
             self._set_right_click_mode_combo_value(self.config.get("right_click_mode", "click"))
             self.right_click_mode_combo.setVisible(self.config.get("right_click_shortcut", False))
             self.minimize_to_tray_checkbox.setText(self.t("minimize_to_tray"))
+            self.start_to_tray_checkbox.setText(self.t("start_to_tray"))
             self.auto_topmost_checkbox.setText(self.t("auto_topmost_on_fullscreen"))
             self.auto_topmost_checkbox.setToolTip(self.t("auto_topmost_hint"))
             self.auto_topmost_checkbox.setChecked(self.config.get("auto_topmost_on_fullscreen", False))
@@ -1910,6 +2048,7 @@ class ConfigUI(QMainWindow):
             self.language_combo.blockSignals(False)
             self.control_opacity_slider.blockSignals(False)
             self.right_click_mode_combo.blockSignals(False)
+            self.trigger_button_combo.blockSignals(False)
 
     def apply_theme(self):
         """应用当前主题到整个界面。"""

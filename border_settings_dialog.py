@@ -3,6 +3,7 @@
 
 from PySide6.QtWidgets import QDialog, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QPushButton, QSlider, QLineEdit, QGroupBox, QColorDialog
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QColor
 
 
 class BorderSettingsDialog(QDialog):
@@ -10,6 +11,8 @@ class BorderSettingsDialog(QDialog):
         super().__init__(parent)
         self.config = config
         self.language = language
+        # 对话框内选择的颜色先暂存，点击"确定"时才写回配置，点击"取消"不产生任何修改
+        self._border_color = self.config.get("border_color", "#000000")
         
         self.setWindowTitle(self.t("border_settings_title"))
         self.setModal(True)
@@ -56,7 +59,7 @@ class BorderSettingsDialog(QDialog):
         # 描边颜色
         settings_layout.addWidget(QLabel(self.t("border_color")), 1, 0)
         self.border_color_button = QPushButton(self.t("choose_color"))
-        self.border_color_button.setStyleSheet(f"background-color: {self.config.get('border_color', '#000000')};")
+        self.border_color_button.setStyleSheet(f"background-color: {self._border_color};")
         self.border_color_button.clicked.connect(self.choose_border_color)
         settings_layout.addWidget(self.border_color_button, 1, 1, 1, 2)
         
@@ -102,9 +105,10 @@ class BorderSettingsDialog(QDialog):
     
     def choose_border_color(self):
         """选择描边颜色"""
-        color = QColorDialog.getColor()
+        # 以当前描边颜色作为颜色对话框的初始值
+        color = QColorDialog.getColor(QColor(self._border_color), self)
         if color.isValid():
-            self.config["border_color"] = color.name()
+            self._border_color = color.name()
             self.border_color_button.setStyleSheet(f"background-color: {color.name()};")
     
     def update_border_opacity_label(self, value):
@@ -124,13 +128,14 @@ class BorderSettingsDialog(QDialog):
         """获取描边设置"""
         return {
             "border_thickness": self.border_thickness_slider.value(),
-            "border_color": self.config.get("border_color", "#000000"),
+            "border_color": self._border_color,
             "border_opacity": self.border_opacity_slider.value() / 100.0
         }
-    
+
     def accept(self):
         """确定按钮"""
         # 更新配置
+        self.config["border_color"] = self._border_color
         self.config["border_thickness"] = self.border_thickness_slider.value()
         self.config["border_opacity"] = self.border_opacity_slider.value() / 100.0
         super().accept()

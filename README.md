@@ -10,8 +10,8 @@ Mainly for games without a built-in crosshair, or for players who want to custom
 
 - **8 crosshair shapes**: cross, dot, square, circle, hollow cross, hollow square, hollow cross + dot, custom image
 - **Click-through**: the overlay window doesn't capture mouse events, so the game works normally
-- **Drag positioning**: switch to drag mode and move the crosshair anywhere; the position is remembered
-- **Customizable parameters**: size, thickness, opacity, color — hollow cross also has gap and line length
+- **Drag positioning**: switch to drag mode and move the crosshair anywhere, or nudge it pixel by pixel with the arrow keys; the position is saved as an offset from the screen center, so it stays put when you change resolution
+- **Customizable parameters**: size, thickness, opacity, color — hollow cross also has gap and center dot size
 - **Border/outline**: add an outline around the crosshair for better visibility on light backgrounds
 - **Custom image**: import your own crosshair image with scale and opacity control
 - **Preset management**: save multiple configs and switch between them; stored in `%APPDATA%/CrosshairApp/`
@@ -19,7 +19,8 @@ Mainly for games without a built-in crosshair, or for players who want to custom
 - **Button toggle crosshair** (optional): besides right-click, you can also trigger it with mouse side buttons 1/2 (back/forward) or a gamepad button (A/B/X/Y, LB/RB, LT/RT, Back/Start, L3/R3, D-pad) — click-to-toggle, hold-to-show, or hold-to-hide, your choice. Note: mouse buttons use a global hook and respond to clicks anywhere, so enable only when needed
 - **Auto topmost on fullscreen** (optional): when the foreground switches to a fullscreen window (e.g. a borderless-fullscreen game), the crosshair is automatically brought back to the top via `SetWindowPos`, so you don't have to reset it manually. Note: does not work for D3D exclusive fullscreen (that's hardware-level display takeover)
 - **System tray**: can minimize to the tray and run in the background, and can also start directly in the tray on launch
-- **Bilingual UI**: Chinese / English
+- **Single instance**: launching the app again brings up the running window instead of starting a second copy
+- **Bilingual UI**: Chinese / English; the "Auto" theme follows the system light/dark setting
 
 ## Requirements
 
@@ -47,7 +48,7 @@ Don't want to install Python? Download the prebuilt exe from [Releases](https://
 
 1. When you launch the app, the crosshair appears at the center of the screen automatically
 2. Pick a shape and tweak parameters on the left — the crosshair updates in real time
-3. To move it, click "Drag Mode", drag the crosshair into place, then click back to "Normal Mode" — the position is saved automatically
+3. To move it, click "Drag Mode" and drag the dashed box around the crosshair, or nudge it with the arrow keys (hold Shift for 10 px steps); then click back to "Normal Mode" or press Enter/Esc — the position is saved automatically
 4. Remember to click "Save Current Config", or save it as a new preset
 5. To toggle visibility in-game, set a global hotkey
 
@@ -55,14 +56,17 @@ Don't want to install Python? Download the prebuilt exe from [Releases](https://
 
 ```
 Crosshair/
-├── crosshair_pyside6.py        # Entry point
+├── crosshair_pyside6.py        # Entry point (single-instance check, log file)
 ├── config_ui_pyside6.py        # Main UI (config window)
-├── overlay_window_pyside6.py   # Overlay (crosshair rendering + mouse hook)
+├── overlay_window_pyside6.py   # Overlay (crosshair window, mouse hook, gamepad polling)
+├── crosshair_render.py         # Crosshair geometry (pixel-aligned shapes and borders)
+├── single_instance.py          # Single-instance support
+├── theme.py                    # Themes (system light/dark detection, style sheets)
+├── background_dialog.py        # UI background image crop dialog
 ├── border_settings_dialog.py   # Border settings dialog
-├── build_v3.2.0.py             # PyInstaller build script (with UPX)
+├── build_v4.0.0.py             # PyInstaller build script (slim build, optional UPX)
 ├── requirements.txt            # Dependencies
-├── FAV/                        # App icon assets (favicon_1024.png, app.ico, ...)
-├── 小林の准星.exe              # Prebuilt executable (v3.2.0, built via build_v3.2.0.py)
+└── FAV/                        # App icon assets (favicon_1024.png, app.ico, ...)
 ```
 
 ## How It Works
@@ -71,25 +75,39 @@ Two key pieces:
 
 **1. Click-through**: a combination of PySide6 window flags — frameless, stay-on-top, tool window, plus `Qt.WindowTransparentForInput`. The window is visible but doesn't receive mouse events, so clicks pass straight through to the game underneath.
 
-**2. Rendering**: a fullscreen transparent window + a QTimer that triggers a repaint every 50ms, drawing the crosshair with QPainter.
+**2. Rendering**: a fullscreen transparent window that repaints only when a setting or the position changes, so it uses almost no CPU while idle. Shapes are snapped to device pixels before QPainter fills them, so edges stay crisp at 100%/125%/150% display scaling.
 
 Earlier experiments tried Tkinter, PyGame, the Win32 API, and PyQt5 before settling on PySide6 — mainly because its `WindowTransparentForInput` is native and the most reliable for click-through, with good rendering quality.
 
-The global hotkey uses Windows `RegisterHotKey`. Mouse buttons (right-click/side buttons) use a low-level mouse hook (`WH_MOUSE_LL`) installed via `SetWindowsHookEx`. Gamepad buttons are detected by polling `XInputGetState` for press/release edges. Auto topmost on fullscreen uses `SetWindowPos` with `HWND_TOPMOST`.
+The global hotkey uses Windows `RegisterHotKey`. Mouse buttons (right-click/side buttons) use a low-level mouse hook (`WH_MOUSE_LL`) installed via `SetWindowsHookEx`; the hook runs on its own thread, so a busy UI never slows down the system mouse. Gamepad buttons are detected by polling `XInputGetState` for press/release edges. Auto topmost on fullscreen uses `SetWindowPos` with `HWND_TOPMOST`. Single-instance support uses a named mutex; a second launch broadcasts a message that brings the running window to the front.
 
 ## Config Files
 
-Configs are stored under `%APPDATA%/CrosshairApp/`, one JSON file per preset. The default preset is `default.json`. You can create, load, save, and delete presets in the UI, and you can also change the storage directory.
+Configs are stored under `%APPDATA%/CrosshairApp/`, one JSON file per preset, holding only crosshair settings. Global settings (tray, theme, background, etc.) live separately in `app_state.json`, so switching presets doesn't affect them. The default preset is `default.json`. You can create, load, save, and delete presets in the UI, and you can also change the storage directory. The packaged build writes its log to `app.log` in the same folder.
 
 ## Build
 
 ```bash
-python build_v3.2.0.py
+python build_v4.0.0.py
 ```
 
-This script packages the app into a single-file exe with PyInstaller, then compresses it with UPX (UPX is auto-downloaded if missing). The output is a release folder and a zip.
+This script packages the app into a single-file exe with PyInstaller and strips Qt components the app doesn't use (software OpenGL, QML, PDF/SVG, networking, Qt's own translations, etc.), giving an exe of about 22 MB. UPX is off by default (it saves little and makes antivirus false positives more likely); pass `--upx` to enable it, and `--out DIR` to choose the output folder. The output is a release folder and a zip.
 
 ## Version History
+
+### v4.0.0
+- **Rewritten crosshair rendering**: shapes are aligned to device pixels, so edges stay crisp at any display scaling; the cross center is no longer brighter than the arms and the border no longer shows through; square and dot sizes now match the setting exactly (previously 1-2 px larger)
+- **Performance**: no more fullscreen repaint every 50ms — the overlay repaints only when needed; custom images are cached after scaling; gamepad detection slows down when no controller is connected
+- **Mouse hook moved to its own thread**: a busy UI no longer slows down the system mouse; right-clicking inside the overlay no longer toggles twice
+- **Better drag mode**: dragging starts only inside the box around the crosshair; arrow keys nudge it (Shift for 10 px), Enter/Esc exits; the hint shows the offset from the screen center
+- **Position saved relative to the screen center**: the crosshair stays in place when you change resolution; old configs are converted automatically
+- **Global settings stored separately from presets**: tray, theme, background, control opacity and auto-topmost live in `app_state.json`, so switching or creating presets no longer loses them
+- **Single instance**: launching again brings up the running window instead of stacking two crosshairs
+- **Hotkeys**: more keys supported (F1-F24, arrows, Home/End, ...) plus Win-key combos; holding the key no longer toggles repeatedly; a registration failure (e.g. the key is taken by another app) is now reported
+- **UI**: the window height adapts to the screen, the content scrolls and the window can be made taller; English UI uses Segoe UI; the "Auto" theme follows system light/dark changes live; the color button shows the color value; "Browse..." button for the config folder
+- **Packaging**: exe shrinks from 48 MB to about 22 MB and starts faster; UPX is no longer used by default, reducing antivirus false positives; the packaged build logs to `%APPDATA%/CrosshairApp/app.log`
+- Fixes: `app_state` showing up in the preset list; presets with invalid file names; the config path box applying changes on every keystroke and forgetting a changed folder after restart; tray tooltip not updating with the visibility state; Cancel in the border dialog not reverting the color; crosshair stuck when the gamepad is unplugged while a button is held; crashes on startup from a damaged config or wrong field types (values are now corrected automatically and files are written atomically); changing language or centering also writing unsaved changes to disk
+- Note: the position format has changed and older versions can't read the new configs; back up `%APPDATA%/CrosshairApp/` before going back to an older version
 
 ### v3.2.0
 - New: "Start minimized to tray" option, next to "Minimize to system tray" — when enabled, the app skips showing the main window on launch and goes straight to the tray

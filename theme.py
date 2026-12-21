@@ -6,6 +6,7 @@
 """
 
 import ctypes
+import ctypes.wintypes
 from PySide6.QtGui import QGuiApplication
 
 
@@ -21,12 +22,15 @@ def detect_system_theme():
     try:
         sh = QGuiApplication.styleHints()
         if hasattr(sh, "colorScheme"):
-            # Qt.ColorScheme.Dark = 2, Light = 1
+            # Qt.ColorScheme.Dark = 2, Light = 1, Unknown = 0
             scheme = sh.colorScheme()
+            value = int(getattr(scheme, "value", 0))
             # 用字符串比较避免版本差异
-            if str(scheme).endswith("Dark") or int(getattr(scheme, "value", 0)) == 2:
+            if str(scheme).endswith("Dark") or value == 2:
                 return "dark"
-            return "light"
+            if str(scheme).endswith("Light") or value == 1:
+                return "light"
+            # Unknown：继续读注册表
     except Exception:
         pass
 

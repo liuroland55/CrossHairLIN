@@ -27,9 +27,9 @@ Thumbs.db
 .DS_Store
 
 # Build artifacts
-upx.exe
-准星程序_v3.2.0_发布包/
-准星程序_v3.2.0.zip
+*.exe
+准星程序_v*_发布包/
+准星程序_v*.zip
 
 # Logs
 *.log

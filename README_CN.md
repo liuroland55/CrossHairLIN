@@ -4,7 +4,7 @@
 
 ## 怎么用
 
-1. 去 [Releases](https://github.com/liuroland55/CrossHairLIN/releases) 下载 exe,双击打开,准星就出来了
+1. 去 [Releases](https://github.com/liuroland55/CrossHairLIN/releases) 下载 exe,双击打开
 2. 挑个形状->调调大小和颜色->「保存当前配置」
 3. 游戏里选**无边框窗口**模式。独占全屏一般显示不出来
 

@@ -10,6 +10,9 @@ from PySide6.QtWidgets import QWidget, QApplication
 from PySide6.QtCore import Qt, QTimer, QPoint, QRect, QObject, Signal, Slot
 from PySide6.QtGui import QPainter, QColor, QPen, QPixmap
 from crosshair_render import build_crosshair_layers, device_length, device_thickness
+from window_utils import (
+    bring_to_top, covers_monitor_of, get_foreground_hwnd, is_window_above, window_process_id
+)
 
 # Windows API 钩子相关
 WH_MOUSE_LL = 14
@@ -59,6 +62,9 @@ _kernel32.GetCurrentThreadId.argtypes = ()
 _kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 _kernel32.GetModuleHandleW.argtypes = (wintypes.LPCWSTR,)
 _kernel32.GetModuleHandleW.restype = wintypes.HMODULE
+
+# 全屏自动置顶的检查间隔
+TOPMOST_CHECK_INTERVAL_MS = 500
 
 # 各触发按键需要关注的鼠标消息；侧键1/2 共用 WM_XBUTTON*，需再看 mouseData 的高位字区分
 _MOUSE_BUTTON_MESSAGES = {
@@ -365,9 +371,12 @@ class OverlayWindow(QWidget):
     # 拖动模式下可抓取区域（围绕准星的方框）的最小半边长，逻辑像素
     DRAG_HANDLE_MIN_HALF = 40
 
-    def __init__(self, config):
+    def __init__(self, config, screen=None):
         super().__init__()
         self.config = config
+        # 准星所在的屏幕；屏幕被拔掉后由主窗口调用 set_target_screen 重新指定
+        self._target_screen = screen or QApplication.primaryScreen()
+        self._target_screen.geometryChanged.connect(self._cover_target_screen)
         
         # 拖动相关变量
         self.is_drag_mode = False
@@ -390,12 +399,12 @@ class OverlayWindow(QWidget):
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setAttribute(Qt.WA_ShowWithoutActivating)
         
-        # 设置全屏
-        self.showFullScreen()
-        
         # 初始化鼠标穿透
         self.setMouseTracking(False)
         self.setWindowFlag(Qt.WindowTransparentForInput, True)
+
+        # 覆盖目标屏幕
+        self._cover_target_screen()
 
         # 注：准星是静态画面，不需要定时重绘。配置变化（updateConfig）、居中、拖动时
         # 都会主动调用 update()，窗口重新显示时 Qt 也会自动重绘。
@@ -407,66 +416,79 @@ class OverlayWindow(QWidget):
 
         # 全屏自动置顶检测
         self.auto_topmost_on_fullscreen = False
-        self.last_fullscreen_hwnd = 0
+        self._topmost_error_logged = False
         self.fullscreen_timer = QTimer()
         self.fullscreen_timer.timeout.connect(self._check_and_topmost_on_fullscreen)
     
+    def _cover_target_screen(self, *_args):
+        """让准星窗口覆盖目标屏幕（屏幕分辨率变化时也会调用）。
+
+        高度故意比屏幕少 1 像素：完全铺满屏幕的窗口会让 Windows 认为有全屏程序在运行，
+        只要准星显示着，系统通知（包括本程序的托盘提示）就会被压制。
+        准星位置按屏幕尺寸计算，不受窗口少 1 像素影响。
+        """
+        self.setScreen(self._target_screen)
+        self.setGeometry(self._target_screen.geometry().adjusted(0, 0, 0, -1))
+        self.update()
+
+    def target_screen(self):
+        """准星当前所在的屏幕。"""
+        return self._target_screen
+
+    def set_target_screen(self, screen):
+        """把准星移到指定屏幕，位置仍按相对该屏幕中心的偏移计算。"""
+        if screen is None or screen is self._target_screen:
+            return
+        try:
+            self._target_screen.geometryChanged.disconnect(self._cover_target_screen)
+        except (RuntimeError, TypeError):
+            pass  # 原来的屏幕已被拔掉，对象已失效
+        self._target_screen = screen
+        screen.geometryChanged.connect(self._cover_target_screen)
+        self.crosshair_pos = QPoint(*self._configured_center_logical()) if self.is_drag_mode else None
+        self._cover_target_screen()
+        # 跨不同缩放比例的屏幕移动时，系统会在移动后再按新缩放调整一次窗口大小，这里再校正一次
+        QTimer.singleShot(200, self._cover_target_screen)
+
     def set_auto_topmost_on_fullscreen(self, enabled):
         """启用或禁用全屏自动置顶检测。
 
-        当检测到前台切换到一个覆盖整个屏幕的窗口(例如无边框全屏游戏)时,
-        通过 SetWindowPos 强制把准星窗口重新提到最顶层,避免被游戏遮挡。
+        准星本身就是置顶窗口，会被盖住通常是因为游戏窗口也设置了置顶：同为置顶窗口时，
+        后置顶或后激活的一方在上面。因此需要持续检查，而不是只在切换到全屏时处理一次。
 
         注意:对 D3D 独占全屏无效(硬件级独占显示器)。
         """
         self.auto_topmost_on_fullscreen = enabled
-        if enabled:
-            self.fullscreen_timer.start(1000)  # 每秒检查一次,开销极小
-        else:
+        if not enabled:
             self.fullscreen_timer.stop()
-            self.last_fullscreen_hwnd = 0
+            return
+        if not self.fullscreen_timer.isActive():
+            self.fullscreen_timer.start(TOPMOST_CHECK_INTERVAL_MS)
+        # 立即检查一次：游戏运行中勾选该选项时马上生效，不用等到下一次定时检查
+        self._check_and_topmost_on_fullscreen()
     
     def _check_and_topmost_on_fullscreen(self):
-        """检测前台全屏窗口并自动重新置顶准星。"""
+        """前台全屏窗口盖住准星时，把准星重新提到最顶层。
+
+        只在确实被盖住时才调整层级，避免无谓地和其他置顶窗口（如游戏内覆盖层）争抢。
+        """
         if not self.auto_topmost_on_fullscreen or not self.isVisible():
             return
         try:
-            user32 = ctypes.windll.user32
-            hwnd = user32.GetForegroundWindow()
-            if not hwnd:
+            foreground = get_foreground_hwnd()
+            # 排除本程序自己的窗口（设置窗口、拖动模式下的准星窗口）
+            if not foreground or window_process_id(foreground) == os.getpid():
                 return
-            
-            # 排除准星窗口自身
-            try:
-                if hwnd == int(self.winId()):
-                    return
-            except Exception:
-                pass
-            
-            # 获取前台窗口矩形
-            rect = wintypes.RECT()
-            if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+
+            my_hwnd = int(self.winId())
+            if not covers_monitor_of(foreground, my_hwnd) or not is_window_above(foreground, my_hwnd):
                 return
-            
-            # 主屏幕尺寸
-            sw = user32.GetSystemMetrics(0)  # SM_CXSCREEN
-            sh = user32.GetSystemMetrics(1)  # SM_CYSCREEN
-            
-            # 判断是否覆盖整个主屏幕(允许少量边距误差)
-            is_fullscreen = (rect.left <= 0 and rect.top <= 0 and
-                             rect.right >= sw and rect.bottom >= sh)
-            
-            if is_fullscreen and hwnd != self.last_fullscreen_hwnd:
-                # 前台切换到一个新的全屏窗口,强制把准星提到最顶层
-                my_hwnd = int(self.winId())
-                # HWND_TOPMOST = -1
-                # SWP_NOMOVE=0x0002 | SWP_NOSIZE=0x0001 | SWP_NOACTIVATE=0x0010 | SWP_SHOWWINDOW=0x0040
-                user32.SetWindowPos(my_hwnd, -1, 0, 0, 0, 0,
-                                    0x0002 | 0x0001 | 0x0010 | 0x0040)
-                self.last_fullscreen_hwnd = hwnd
-            elif not is_fullscreen:
-                # 退出全屏,重置记录,下次进入全屏会再次触发
-                self.last_fullscreen_hwnd = 0
+
+            error = bring_to_top(my_hwnd)
+            # 定时检查会反复执行，失败只记录一次，避免刷屏
+            if error and not self._topmost_error_logged:
+                self._topmost_error_logged = True
+                print(f"Failed to bring crosshair to top, error code: {error}")
         except Exception as e:
             print(f"全屏置顶检测出错: {e}")
     
@@ -555,7 +577,8 @@ class OverlayWindow(QWidget):
 
         # 重新显示窗口以应用窗口标志更改
         self.hide()
-        self.showFullScreen()
+        self._cover_target_screen()
+        self.show()
 
         if self.is_drag_mode:
             # 激活准星窗口，让方向键 / Enter / Esc 立即生效
@@ -585,7 +608,7 @@ class OverlayWindow(QWidget):
         """拖动模式下移动准星（逻辑像素），并限制在屏幕范围内。"""
         if self.crosshair_pos is None:
             self.crosshair_pos = QPoint(*self._configured_center_logical())
-        screen_size = QApplication.primaryScreen().size()
+        screen_size = self._target_screen.size()
         x = min(max(self.crosshair_pos.x() + dx, 0), screen_size.width() - 1)
         y = min(max(self.crosshair_pos.y() + dy, 0), screen_size.height() - 1)
         self.crosshair_pos = QPoint(x, y)
@@ -637,10 +660,9 @@ class OverlayWindow(QWidget):
             self.drag_start_pos = current_pos
             self._move_crosshair_by(delta.x(), delta.y())
     
-    @staticmethod
-    def _screen_center_logical():
-        """主屏幕中心（逻辑像素）。准星窗口全屏覆盖主屏幕，位置均以此为基准。"""
-        screen_size = QApplication.primaryScreen().size()
+    def _screen_center_logical(self):
+        """目标屏幕中心（逻辑像素，相对该屏幕左上角）。准星窗口覆盖整个屏幕，位置均以此为基准。"""
+        screen_size = self._target_screen.size()
         return screen_size.width() // 2, screen_size.height() // 2
 
     def _configured_offset(self):
@@ -661,7 +683,7 @@ class OverlayWindow(QWidget):
         偏移是相对屏幕中心保存的，所以换分辨率后居中的准星仍然居中；
         在更大的屏幕上保存的偏移放到小屏幕上也不会跑到屏幕外。
         """
-        screen_size = QApplication.primaryScreen().size()
+        screen_size = self._target_screen.size()
         cx, cy = self._screen_center_logical()
         dx, dy = self._configured_offset()
         x = min(max(cx + dx, 0), screen_size.width() - 1)
@@ -685,7 +707,7 @@ class OverlayWindow(QWidget):
 
         直接取物理分辨率的中点：在 125%/150% 等缩放下，逻辑中点换算回物理像素可能偏差半个像素。
         """
-        screen_size = QApplication.primaryScreen().size()
+        screen_size = self._target_screen.size()
         dx, dy = self.get_crosshair_offset()
         px = int(round(screen_size.width() * dpr)) // 2 + int(math.floor(dx * dpr + 0.5))
         py = int(round(screen_size.height() * dpr)) // 2 + int(math.floor(dy * dpr + 0.5))

@@ -20,9 +20,12 @@ from PySide6.QtGui import (
     QFont, QColor, QKeySequence, QAction, QIcon, QPen, QPainter, QPixmap, QImage,
     QGuiApplication
 )
+import silent_ui
 from theme import detect_system_theme, get_effective_theme, generate_qss
 from background_dialog import BackgroundCropDialog
 from single_instance import show_window_message_id
+from share_code import ShareCodeError, decode_share_code, encode_share_code, find_share_code
+from window_utils import get_foreground_window, is_exclusive_fullscreen_active
 
 # Windows API constants
 WM_HOTKEY = 0x0312
@@ -31,6 +34,23 @@ MOD_CONTROL = 0x0002
 MOD_SHIFT = 0x0004
 MOD_WIN = 0x0008
 MOD_NOREPEAT = 0x4000  # 按住快捷键不放时不重复触发（否则准星会来回闪烁）
+
+# 全局快捷键编号 → 配置字段
+HOTKEY_TOGGLE = 1
+HOTKEY_NEXT_PRESET = 2
+HOTKEY_CONFIG_KEYS = {HOTKEY_TOGGLE: "hotkey", HOTKEY_NEXT_PRESET: "next_preset_hotkey"}
+
+# 前台窗口检查间隔；离开游戏后连续这么多次检查都不在游戏中才算真正离开，
+# 避免 Alt+Tab 切换界面、弹窗短暂抢占前台时来回切换预设
+FOREGROUND_CHECK_INTERVAL_MS = 500
+LEAVE_GAME_CHECKS = 2
+# 桌面和任务栏属于 explorer.exe，桌面窗口同样铺满屏幕，不能当作全屏游戏
+SHELL_PROGRAM = "explorer.exe"
+
+# 准星所在显示器：主显示器 / 跟随游戏 / "screen:<显示器标识>"
+MONITOR_PRIMARY = "primary"
+MONITOR_FOLLOW = "follow"
+MONITOR_SCREEN_PREFIX = "screen:"
 
 # Qt 按键 → Windows 虚拟键码（字母、数字、F1-F24 在 _qt_key_to_vk 中按区间换算）
 _QT_KEY_TO_VK = {
@@ -165,6 +185,11 @@ DEFAULT_GLOBAL_CONFIG = {
     "minimize_to_tray": False,
     "start_to_tray": False,
     "auto_topmost_on_fullscreen": False,
+    "next_preset_hotkey": "",
+    "monitor": MONITOR_PRIMARY,
+    "game_profiles_enabled": False,
+    "game_profiles": {},  # {程序文件名（小写）: 预设名}
+    "game_only_show": False,
     "theme": "auto",
     "ui_bg_enabled": False,
     "ui_bg_image": "",
@@ -191,8 +216,9 @@ _NUMERIC_FIELDS = {
     "ui_bg_opacity": (0.0, 1.0, False),
 }
 _BOOL_FIELDS = ("right_click_shortcut", "enable_border", "minimize_to_tray",
-                "start_to_tray", "auto_topmost_on_fullscreen", "ui_bg_enabled")
-_STRING_FIELDS = ("hotkey", "custom_image_path", "ui_bg_image")
+                "start_to_tray", "auto_topmost_on_fullscreen", "ui_bg_enabled",
+                "game_profiles_enabled", "game_only_show")
+_STRING_FIELDS = ("hotkey", "next_preset_hotkey", "monitor", "custom_image_path", "ui_bg_image")
 _COLOR_FIELDS = ("color", "border_color")
 _ENUM_FIELDS = {
     "shape": SHAPE_VALUES,
@@ -215,7 +241,7 @@ def _coerce_number(value, default, minimum, maximum, integer=False):
         return default
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     if number != number or number in (float("inf"), float("-inf")):
         return default
@@ -256,6 +282,28 @@ def _normalize_position(position):
     return result
 
 
+def _normalize_game_profiles(profiles):
+    """游戏关联统一为 {小写程序文件名: 合法预设名}，丢弃格式不对的项。"""
+    if not isinstance(profiles, dict):
+        return {}
+    return {os.path.basename(exe).lower(): preset for exe, preset in profiles.items()
+            if os.path.basename(exe) and is_valid_preset_name(preset)}
+
+
+def screen_ids(screens):
+    """为每个显示器生成稳定的标识（名称 + 序列号）；完全相同的多台显示器按位置编号区分。
+
+    返回 [(标识, QScreen), ...]，按从左到右、从上到下排序。
+    """
+    result = []
+    counts = {}
+    for screen in sorted(screens, key=lambda s: (s.geometry().x(), s.geometry().y())):
+        base = f"{screen.name()}|{screen.serialNumber()}"
+        counts[base] = counts.get(base, 0) + 1
+        result.append((base if counts[base] == 1 else f"{base}#{counts[base]}", screen))
+    return result
+
+
 def normalize_config(config):
     """就地修正配置中类型错误或越界的已知字段，并返回该配置。
 
@@ -282,6 +330,8 @@ def normalize_config(config):
             config[key] = _default_value(key)
     if "position" in config:
         config["position"] = _normalize_position(config["position"])
+    if "game_profiles" in config:
+        config["game_profiles"] = _normalize_game_profiles(config["game_profiles"])
     return config
 
 
@@ -460,6 +510,35 @@ class ConfigUI(QMainWindow):
                 "invalid_preset_name": "预设名称无效：不能为空，不能包含 \\ / : * ? \" < > | 等字符，也不能使用系统保留名称。",
                 "load_preset_failed": "加载预设失败：{error}",
                 "hotkey_register_failed": "快捷键「{hotkey}」注册失败：可能已被其他程序占用，或暂不支持该按键。",
+                "game_auto_switch": "按游戏自动切换预设",
+                "game_auto_switch_hint": "关联的程序切到前台时自动使用对应的预设，离开后恢复原来的预设",
+                "game_profiles_button": "关联游戏...",
+                "game_profiles_title": "关联游戏",
+                "game_profiles_hint": "程序切到前台时自动换成对应的预设，离开后恢复原来的预设。按程序文件名（如 cs2.exe）识别。",
+                "game_program": "程序",
+                "game_preset": "预设",
+                "game_add_running": "从运行中的程序添加...",
+                "game_add_file": "选择程序文件...",
+                "game_remove": "移除",
+                "game_pick_running": "选择程序:",
+                "game_no_running": "没有找到可以添加的程序，请先启动游戏。",
+                "game_only_show": "只在关联的游戏中显示准星",
+                "game_only_show_hint": "切到其他程序时自动隐藏准星，“按键切换准星”也暂停响应；全局快捷键仍然可用",
+                "exclusive_fullscreen_hint": "检测到「{exe}」可能使用了独占全屏。如果游戏里看不到准星，请在游戏的画面设置中改用无边框窗口模式。",
+                "next_preset": "切换预设:",
+                "next_preset_hint": "点击设置全局快捷键，按下后依次切换到下一个预设",
+                "monitor": "显示器:",
+                "monitor_hint": "准星显示在哪个显示器上。跟随游戏：自动移到全屏游戏或已关联游戏所在的显示器",
+                "monitor_primary": "主显示器",
+                "monitor_follow": "跟随游戏",
+                "monitor_disconnected": "{name}（未连接）",
+                "copy_share_code": "复制分享码",
+                "import_share_code": "导入分享码",
+                "share_code_copied": "分享码已复制到剪贴板：\n\n{code}\n\n只包含准星外观，不包含位置和快捷键。",
+                "share_code_image": "自定义图片准星无法生成分享码。",
+                "share_code_prompt": "请粘贴分享码：",
+                "share_code_invalid": "分享码无效或不完整，请重新复制后再试。",
+                "shared_preset_name": "分享预设",
             },
             "en": {
                 "title": "Roland's Crosshair",
@@ -587,6 +666,35 @@ class ConfigUI(QMainWindow):
                 "invalid_preset_name": "Invalid preset name: it can't be empty, contain characters such as \\ / : * ? \" < > |, or use a reserved name.",
                 "load_preset_failed": "Failed to load preset: {error}",
                 "hotkey_register_failed": "Failed to register hotkey \"{hotkey}\": it may be in use by another program or not supported.",
+                "game_auto_switch": "Auto-switch preset per game",
+                "game_auto_switch_hint": "Use the linked preset while a linked program is in the foreground, and restore the previous one afterwards",
+                "game_profiles_button": "Link Games...",
+                "game_profiles_title": "Link Games",
+                "game_profiles_hint": "While a program is in the foreground its preset is used automatically; the previous preset is restored afterwards. Programs are matched by file name (e.g. cs2.exe).",
+                "game_program": "Program",
+                "game_preset": "Preset",
+                "game_add_running": "Add Running Program...",
+                "game_add_file": "Choose File...",
+                "game_remove": "Remove",
+                "game_pick_running": "Choose a program:",
+                "game_no_running": "No programs to add. Start the game first.",
+                "game_only_show": "Only show the crosshair in linked games",
+                "game_only_show_hint": "Hide the crosshair and pause the button toggle in other programs; global hotkeys still work",
+                "exclusive_fullscreen_hint": "\"{exe}\" may be using exclusive fullscreen. If you can't see the crosshair in the game, switch its display mode to borderless windowed.",
+                "next_preset": "Next Preset:",
+                "next_preset_hint": "Click to set a global hotkey that switches to the next preset",
+                "monitor": "Monitor:",
+                "monitor_hint": "Which monitor shows the crosshair. Follow game: move to the monitor of the fullscreen or linked game",
+                "monitor_primary": "Primary",
+                "monitor_follow": "Follow Game",
+                "monitor_disconnected": "{name} (disconnected)",
+                "copy_share_code": "Copy Share Code",
+                "import_share_code": "Import Share Code",
+                "share_code_copied": "Share code copied to the clipboard:\n\n{code}\n\nIt contains the crosshair's look only, not its position or hotkeys.",
+                "share_code_image": "Custom image crosshairs can't be turned into a share code.",
+                "share_code_prompt": "Paste a share code:",
+                "share_code_invalid": "The share code is invalid or incomplete. Please copy it again.",
+                "shared_preset_name": "Shared Preset",
             }
         }
         
@@ -611,9 +719,23 @@ class ConfigUI(QMainWindow):
         self.config_file_path = self.get_config_path(last_preset)
 
         # 全局快捷键相关
-        self.global_hotkey_id = 1
-        self.hotkey_registered = False
+        self._registered_hotkeys = set()
         self._hotkey_error_text = ""
+
+        # 按游戏自动切换预设
+        self._foreground_game = None  # 当前所在的已关联游戏；"" 表示不在游戏中，None 表示尚未判断
+        self._outside_checks = 0  # 连续检测到不在游戏中的次数
+        self._base_preset = None  # 自动切换前使用的预设，离开游戏后恢复；None 表示没有自动切换
+        self._preset_drafts = {}  # 自动或用快捷键切走预设时暂存未保存的改动，切回时恢复
+        self._hidden_outside_games = False  # 准星是否因为"只在游戏中显示"而被自动隐藏
+        # 独占全屏提示：检测到时先记下，退出独占全屏后再提示（独占全屏中系统不显示通知）
+        self._exclusive_pending = None
+        self._exclusive_notified = set()
+        self._exclusive_notice_exe = None
+
+        self._foreground_timer = QTimer(self)
+        self._foreground_timer.setInterval(FOREGROUND_CHECK_INTERVAL_MS)
+        self._foreground_timer.timeout.connect(self._on_foreground_check)
 
         # 重复启动程序时，新进程会广播这条消息，收到后显示设置窗口（见 single_instance.py）
         self._show_window_message = show_window_message_id()
@@ -665,8 +787,13 @@ class ConfigUI(QMainWindow):
 
         self.setup_ui()
         
-        # 程序启动后默认显示准星
-        QTimer.singleShot(500, self.show_crosshair)
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(self._on_screens_changed)
+        app.screenRemoved.connect(self._on_screens_changed)
+        app.primaryScreenChanged.connect(self._on_screens_changed)
+
+        # 程序启动后默认显示准星，随后开始检查前台窗口
+        QTimer.singleShot(500, self._start_crosshair)
         
     def t(self, key):
         """获取当前语言的字符串"""
@@ -776,7 +903,8 @@ class ConfigUI(QMainWindow):
         """保存应用级状态，供下次启动时恢复。成功返回 True，失败返回 False。"""
         self._app_state_save_timer.stop()  # 已经在保存了，取消尚未触发的延迟保存
         try:
-            state = {"language": self.language, "last_preset": self._current_preset_name()}
+            # 在游戏中自动切换了预设时，记录切换前的预设，下次启动不会停留在游戏专用的预设上
+            state = {"language": self.language, "last_preset": self._base_preset or self._current_preset_name()}
             # 只有用户改过预设目录时才记录，默认目录不写入
             if os.path.normcase(os.path.abspath(self.config_dir)) != os.path.normcase(os.path.abspath(self.app_data_dir)):
                 state["config_dir"] = self.config_dir
@@ -890,6 +1018,13 @@ class ConfigUI(QMainWindow):
         self.error_label.setObjectName("errorLabel")
         self.error_label.setVisible(False)
         config_layout.addWidget(self.error_label)
+
+        # 独占全屏提示（默认不显示）
+        self.notice_label = QLabel()
+        self.notice_label.setObjectName("warningLabel")
+        self.notice_label.setWordWrap(True)
+        self.notice_label.setVisible(False)
+        config_layout.addWidget(self.notice_label)
         
         # 按钮
         button_layout = QHBoxLayout()
@@ -913,6 +1048,16 @@ class ConfigUI(QMainWindow):
         self.open_folder_button.clicked.connect(self.open_config_folder)
         
         config_layout.addLayout(button_layout)
+
+        # 分享码
+        share_layout = QHBoxLayout()
+        self.copy_share_code_button = QPushButton(self.t("copy_share_code"))
+        self.copy_share_code_button.clicked.connect(self.copy_share_code)
+        share_layout.addWidget(self.copy_share_code_button)
+        self.import_share_code_button = QPushButton(self.t("import_share_code"))
+        self.import_share_code_button.clicked.connect(self.import_share_code)
+        share_layout.addWidget(self.import_share_code_button)
+        config_layout.addLayout(share_layout)
         main_layout.addWidget(self.config_group)
         
         # 控制按钮
@@ -977,7 +1122,7 @@ class ConfigUI(QMainWindow):
         self.opacity_var = self.config["opacity"]
         self.opacity_slider = QSlider(Qt.Horizontal)
         self.opacity_slider.setRange(10, 100)
-        self.opacity_slider.setValue(int(self.opacity_var * 100))
+        self.opacity_slider.setValue(round(self.opacity_var * 100))
         self.opacity_slider.valueChanged.connect(self.update_opacity_label)
         self.opacity_entry = QLineEdit(str(self.opacity_var))
         self.opacity_entry.setFixedWidth(60)
@@ -1035,7 +1180,7 @@ class ConfigUI(QMainWindow):
         self.image_scale_var = self.config.get("custom_image_scale", 1.0)
         self.image_scale_slider = QSlider(Qt.Horizontal)
         self.image_scale_slider.setRange(1, 300)
-        self.image_scale_slider.setValue(int(self.image_scale_var * 100))
+        self.image_scale_slider.setValue(round(self.image_scale_var * 100))
         self.image_scale_slider.valueChanged.connect(self.update_image_scale_label)
         self.image_scale_entry = QLineEdit(str(self.image_scale_var))
         self.image_scale_entry.setFixedWidth(60)
@@ -1110,7 +1255,7 @@ class ConfigUI(QMainWindow):
         self.hotkey_button.clicked.connect(self.set_hotkey)
         self.hotkey_button.setToolTip(self.t("hotkey_hint"))
         self.hotkey_button.setFixedHeight(24)
-        self.hotkey_button.setMaximumWidth(100)
+        self.hotkey_button.setMaximumWidth(140)
         hotkey_layout.addWidget(self.hotkey_button)
         
         self.clear_hotkey_button = QPushButton(self.t("clear_hotkey"))
@@ -1118,7 +1263,23 @@ class ConfigUI(QMainWindow):
         self.clear_hotkey_button.setFixedHeight(24)
         self.clear_hotkey_button.setMaximumWidth(80)
         hotkey_layout.addWidget(self.clear_hotkey_button)
-        
+
+        # 切换到下一个预设的快捷键（全局设置，不随预设变化）
+        hotkey_layout.addSpacing(12)
+        self.next_preset_label = QLabel(self.t("next_preset"))
+        hotkey_layout.addWidget(self.next_preset_label)
+        self.next_preset_button = QPushButton(self.config.get("next_preset_hotkey") or self.t("hotkey_undefined"))
+        self.next_preset_button.clicked.connect(self.set_next_preset_hotkey)
+        self.next_preset_button.setToolTip(self.t("next_preset_hint"))
+        self.next_preset_button.setFixedHeight(24)
+        self.next_preset_button.setMaximumWidth(140)
+        hotkey_layout.addWidget(self.next_preset_button)
+        self.clear_next_preset_button = QPushButton(self.t("clear_hotkey"))
+        self.clear_next_preset_button.clicked.connect(self.clear_next_preset_hotkey)
+        self.clear_next_preset_button.setFixedHeight(24)
+        self.clear_next_preset_button.setMaximumWidth(80)
+        hotkey_layout.addWidget(self.clear_next_preset_button)
+
         hotkey_layout.addStretch()
         settings_layout.addLayout(hotkey_layout, 10, 0, 1, 3)
         
@@ -1134,7 +1295,17 @@ class ConfigUI(QMainWindow):
         self.drag_button.clicked.connect(self.toggle_drag_mode)
         self.drag_button.setObjectName("dragButton")
         position_layout.addWidget(self.drag_button)
-        
+
+        position_layout.addSpacing(12)
+        self.monitor_label = QLabel(self.t("monitor"))
+        position_layout.addWidget(self.monitor_label)
+        self.monitor_combo = QComboBox()
+        self.monitor_combo.setMaximumWidth(200)
+        self.monitor_combo.setToolTip(self.t("monitor_hint"))
+        self._refresh_monitor_combo()
+        self.monitor_combo.currentIndexChanged.connect(self.on_monitor_changed)
+        position_layout.addWidget(self.monitor_combo)
+
         position_layout.addStretch()
         settings_layout.addLayout(position_layout, 11, 0, 1, 3)
         
@@ -1169,6 +1340,20 @@ class ConfigUI(QMainWindow):
 
         right_click_layout.addStretch()
         main_layout.addLayout(right_click_layout)
+
+        # 按游戏自动切换预设
+        game_layout = QHBoxLayout()
+        self.game_profiles_checkbox = QCheckBox(self.t("game_auto_switch"))
+        self.game_profiles_checkbox.setChecked(self.config.get("game_profiles_enabled", False))
+        self.game_profiles_checkbox.setToolTip(self.t("game_auto_switch_hint"))
+        self.game_profiles_checkbox.stateChanged.connect(self.on_game_profiles_enabled_changed)
+        game_layout.addWidget(self.game_profiles_checkbox)
+        self.game_profiles_button = QPushButton(self.t("game_profiles_button"))
+        self.game_profiles_button.clicked.connect(self.open_game_profiles)
+        self.game_profiles_button.setVisible(self.config.get("game_profiles_enabled", False))
+        game_layout.addWidget(self.game_profiles_button)
+        game_layout.addStretch()
+        main_layout.addLayout(game_layout)
 
         # 关闭到托盘 / 打开时启动到托盘 / 全屏置顶 三个选项同一行
         options_layout = QHBoxLayout()
@@ -1360,6 +1545,7 @@ class ConfigUI(QMainWindow):
             self.config_path_entry.setText(self.config_file_path)
             return
 
+        self._base_preset = None  # 待恢复的预设属于原目录，换目录后不再适用
         preset_name = self._current_preset_name()
         old_dir, old_path = self.config_dir, self.config_file_path
         self.config_dir = new_dir
@@ -1378,6 +1564,7 @@ class ConfigUI(QMainWindow):
                 return
             self.save_app_state()
             self.update_preset_list()
+        self._preset_drafts.clear()  # 暂存的改动同样属于原目录
         self.config_path_entry.setText(self.config_file_path)
 
     def on_preset_selected(self, preset_name):
@@ -1402,58 +1589,144 @@ class ConfigUI(QMainWindow):
         finally:
             self.preset_combo.blockSignals(False)
 
-    def _select_and_load_preset(self, preset_name):
+    def _select_and_load_preset(self, preset_name, silent=False):
         """在下拉框中选中指定预设（不触发信号）并加载它。"""
         self.preset_combo.blockSignals(True)
         try:
             self.preset_combo.setCurrentText(preset_name)
         finally:
             self.preset_combo.blockSignals(False)
-        return self._load_preset_by_name(preset_name)
+        return self._load_preset_by_name(preset_name, silent)
 
     def create_preset(self):
         """创建新的预设配置：准星相关设置使用默认值，全局设置（托盘、主题等）保持不变。"""
-        preset_name, ok = QInputDialog.getText(self, self.t("new_preset"), self.t("new_preset_name"))
+        self._create_preset_from(DEFAULT_PRESET_CONFIG)
+
+    def _create_preset_from(self, preset_data, default_name=""):
+        """询问预设名称，用给定内容创建预设文件并加载。不会覆盖已有预设。"""
+        preset_name, ok = QInputDialog.getText(self, self.t("new_preset"), self.t("new_preset_name"),
+                                               QLineEdit.Normal, default_name)
         if not ok or not preset_name.strip():
             return
         preset_name = preset_name.strip()
         if not is_valid_preset_name(preset_name):
-            QMessageBox.warning(self, self.t("warning"), self.t("invalid_preset_name"))
+            silent_ui.warning(self, self.t("warning"), self.t("invalid_preset_name"))
             return
-        if preset_name in self.get_available_presets():
-            QMessageBox.warning(self, self.t("warning"), self.format_text("preset_exists", name=preset_name))
+        # 直接检查文件是否存在：Windows 文件名不区分大小写，"Default" 与 "default" 是同一个文件
+        if os.path.exists(self.get_config_path(preset_name)):
+            silent_ui.warning(self, self.t("warning"), self.format_text("preset_exists", name=preset_name))
             return
 
         try:
-            _write_json_atomic(self.get_config_path(preset_name), copy.deepcopy(DEFAULT_PRESET_CONFIG))
+            _write_json_atomic(self.get_config_path(preset_name), copy.deepcopy(preset_data))
         except Exception as e:
-            QMessageBox.critical(self, self.t("error"), str(e))
+            silent_ui.critical(self, self.t("error"), str(e))
             return
 
         self.update_preset_list()
         # 加载新预设：同时刷新界面、注册快捷键（新预设默认无快捷键，会清除旧预设遗留的快捷键）、
         # 同步按键触发钩子并记录为最近使用的预设
         self._select_and_load_preset(preset_name)
-        QMessageBox.information(self, self.t("success"), self.format_text("preset_created", name=preset_name))
+        silent_ui.information(self, self.t("success"), self.format_text("preset_created", name=preset_name))
+
+    def copy_share_code(self):
+        """把界面上当前的准星外观（包括未保存的改动）编码成分享码，复制到剪贴板。"""
+        self.update_config_from_ui()
+        preset = self._preset_data()
+        for key in ("color", "border_color"):
+            preset[key] = QColor(preset[key]).name()  # 统一为 #rrggbb
+        try:
+            code = encode_share_code(preset)
+        except ShareCodeError:
+            silent_ui.warning(self, self.t("warning"), self.t("share_code_image"))
+            return
+        QGuiApplication.clipboard().setText(code)
+        silent_ui.information(self, self.t("success"), self.format_text("share_code_copied", code=code))
+
+    def import_share_code(self):
+        """导入分享码：总是新建一个预设，不影响已有预设。剪贴板里有分享码时自动填入。"""
+        clipboard_code = find_share_code(QGuiApplication.clipboard().text()) or ""
+        text, ok = QInputDialog.getText(self, self.t("import_share_code"), self.t("share_code_prompt"),
+                                        QLineEdit.Normal, clipboard_code)
+        if not ok or not text.strip():
+            return
+        try:
+            shared = decode_share_code(text)
+        except ShareCodeError as e:
+            print(f"Invalid share code: {e}")
+            silent_ui.warning(self, self.t("warning"), self.t("share_code_invalid"))
+            return
+        preset = normalize_config({**copy.deepcopy(DEFAULT_PRESET_CONFIG), **shared})
+        base_name = self.t("shared_preset_name")
+        name, number = base_name, 2
+        while os.path.exists(self.get_config_path(name)):
+            name, number = f"{base_name} {number}", number + 1
+        self._create_preset_from(preset, name)
 
     def load_preset(self):
         """加载下拉框中选中的预设配置"""
         preset_name = self.preset_combo.currentText()
         if not preset_name:
-            QMessageBox.warning(self, self.t("warning"), self.t("select_preset"))
+            silent_ui.warning(self, self.t("warning"), self.t("select_preset"))
             return
         self._load_preset_by_name(preset_name)
 
-    def _load_preset_by_name(self, preset_name):
-        """加载指定预设并应用到界面、快捷键、按键触发与准星显示。成功返回 True。"""
+    def _unsaved_preset_data(self):
+        """当前预设有未保存的改动时返回完整内容，否则返回 None。"""
+        current = self._preset_data()
+        saved = self._build_runtime_config(self.load_config(), {})
+        saved = {k: v for k, v in saved.items() if k not in NON_PRESET_KEYS}
+        return current if current != saved else None
+
+    def _switch_preset(self, preset_name):
+        """自动切换或用快捷键切换预设：不弹对话框，未保存的改动暂存在内存中，切回时恢复。成功返回 True。"""
+        previous = self._current_preset_name()
+        unsaved = self._unsaved_preset_data()
+        if not self._select_and_load_preset(preset_name, silent=True):
+            return False
+        if unsaved is not None:
+            self._preset_drafts[previous] = unsaved
+        return True
+
+    def _preset_switch_blocked(self):
+        """对话框打开（正在编辑当前配置）或拖动模式下，暂时不能切换预设。"""
+        return (QApplication.activeModalWidget() is not None
+                or (self.overlay_window is not None and self.overlay_window.is_drag_mode))
+
+    def cycle_preset(self):
+        """切换到列表中的下一个预设，无法加载的预设自动跳过。"""
+        if self._preset_switch_blocked():
+            return
+        presets = self.get_available_presets()
+        current = self._current_preset_name()
+        start = presets.index(current) + 1 if current in presets else 0
+        for preset_name in presets[start:] + presets[:start]:
+            if preset_name != current and self._switch_preset(preset_name):
+                return
+
+    def _load_preset_by_name(self, preset_name, silent=False):
+        """加载指定预设并应用到界面、快捷键、按键触发与准星显示。成功返回 True。
+
+        silent: 自动切换或用快捷键切换时使用，失败不弹对话框（用户可能正在游戏中），
+        并恢复之前暂存的未保存改动。用户在界面上主动加载时始终以文件内容为准。
+        """
         config_path = self.get_config_path(preset_name)
         try:
             loaded_config = _read_json_file(config_path) if os.path.exists(config_path) else {}
         except Exception as e:
-            QMessageBox.critical(self, self.t("error"), self.format_text("load_preset_failed", error=e))
+            print(f"Failed to load preset {preset_name}: {e}")
+            if not silent:
+                silent_ui.critical(self, self.t("error"), self.format_text("load_preset_failed", error=e))
             # 加载失败时保持当前预设不变，下拉框也恢复为当前预设
             self.update_preset_list()
             return False
+
+        draft = self._preset_drafts.pop(preset_name, None)
+        if silent and draft is not None:
+            loaded_config = draft
+        if not silent:
+            # 用户主动选择了预设：离开游戏后保持这个选择，不再恢复到之前的预设
+            self._base_preset = None
 
         self.current_config_file = preset_name + '.json'
         self.config_file_path = config_path
@@ -1469,8 +1742,11 @@ class ConfigUI(QMainWindow):
         # 重新注册全局快捷键，确保切换预设后快捷键立即生效（而不必手动重新设置）
         self.setup_hotkey_shortcut()
 
-        # 记录本次使用的预设，供下次启动时恢复
-        self.save_app_state()
+        # 记录本次使用的预设，供下次启动时恢复（自动切换时延迟写盘，避免游戏中卡顿）
+        if silent:
+            self._app_state_save_timer.start()
+        else:
+            self.save_app_state()
 
         if self.overlay_window:
             # 更新准星显示
@@ -1494,17 +1770,17 @@ class ConfigUI(QMainWindow):
             self.config["position"] = {"dx": dx, "dy": dy}
 
         self.save_config()
-        QMessageBox.information(self, self.t("success"), self.format_text("config_saved", path=self.config_file_path))
+        silent_ui.information(self, self.t("success"), self.format_text("config_saved", path=self.config_file_path))
     
     def delete_preset(self):
         """删除预设配置"""
         preset_name = self.preset_combo.currentText()
         if not preset_name:
-            QMessageBox.warning(self, self.t("warning"), self.t("select_preset"))
+            silent_ui.warning(self, self.t("warning"), self.t("select_preset"))
             return
         
         if preset_name == 'default':
-            QMessageBox.warning(self, self.t("warning"), self.t("cannot_delete_default"))
+            silent_ui.warning(self, self.t("warning"), self.t("cannot_delete_default"))
             return
         
         reply = QMessageBox.question(self, self.t("confirm"), self.format_text("delete_confirm", name=preset_name))
@@ -1513,20 +1789,21 @@ class ConfigUI(QMainWindow):
             try:
                 if os.path.exists(preset_file):
                     os.remove(preset_file)
-                    QMessageBox.information(self, self.t("success"), self.t("preset_deleted"))
+                    self._preset_drafts.pop(preset_name, None)
+                    silent_ui.information(self, self.t("success"), self.t("preset_deleted"))
                     self.update_preset_list()
                     # 显式加载 default 预设（旧版本依赖 setCurrentText 触发信号来加载，
                     # 下拉框当前项恰好已经是 default 时信号不会触发，导致删除后没有加载任何预设）
                     self._select_and_load_preset('default')
             except Exception as e:
-                QMessageBox.critical(self, self.t("error"), self.format_text("delete_failed", error=str(e)))
+                silent_ui.critical(self, self.t("error"), self.format_text("delete_failed", error=str(e)))
     
     def open_config_folder(self):
         """打开配置文件夹"""
         try:
             os.startfile(self.config_dir)
         except Exception as e:
-            QMessageBox.critical(self, self.t("error"), self.format_text("cannot_open_folder", error=str(e)))
+            silent_ui.critical(self, self.t("error"), self.format_text("cannot_open_folder", error=str(e)))
     
     
     def _commit_slider_entry(self, entry, slider, divisor=1):
@@ -1581,12 +1858,18 @@ class ConfigUI(QMainWindow):
         else:
             self.hide_crosshair()
     
+    def _start_crosshair(self):
+        """程序启动完成：显示准星并开始检查前台窗口。"""
+        self.show_crosshair()
+        self._foreground_timer.start()
+
     def show_crosshair(self):
         """显示准星"""
+        self._hidden_outside_games = False
         is_new_overlay = self.overlay_window is None
         if is_new_overlay:
             from overlay_window_pyside6 import OverlayWindow
-            self.overlay_window = OverlayWindow(self.config)
+            self.overlay_window = OverlayWindow(self.config, self._selected_screen())
             # 拖动模式下在准星窗口按 Enter / Esc 完成拖动，与点击"正常模式"按钮效果相同
             self.overlay_window.drag_mode_exit_requested.connect(self.toggle_drag_mode)
 
@@ -1644,7 +1927,7 @@ class ConfigUI(QMainWindow):
     def toggle_drag_mode(self):
         """切换拖动模式"""
         if not self.is_shown:
-            QMessageBox.warning(self, self.t("warning"), self.t("show_crosshair_first"))
+            silent_ui.warning(self, self.t("warning"), self.t("show_crosshair_first"))
             return
         
         if self.overlay_window:
@@ -1760,11 +2043,11 @@ class ConfigUI(QMainWindow):
         is_gamepad = trigger.startswith("gamepad_")
 
         if mode == "hold_show":
-            down, up = self.show_crosshair, self.hide_crosshair
+            down, up = self._trigger_show, self._trigger_hide
         elif mode == "hold_hide":
-            down, up = self.hide_crosshair, self.show_crosshair
+            down, up = self._trigger_hide, self._trigger_show
         else:
-            down, up = self.toggle_crosshair, None
+            down, up = self._trigger_toggle, None
 
         if is_gamepad:
             self.overlay_window.unregister_global_mouse_hook()
@@ -1772,6 +2055,199 @@ class ConfigUI(QMainWindow):
         else:
             self.overlay_window.unregister_gamepad_hook()
             self.overlay_window.register_global_mouse_hook(down, up, trigger)
+
+    def _outside_linked_games(self):
+        """启用了"只在关联的游戏中显示"，并且当前不在游戏中。"""
+        return (self.config.get("game_profiles_enabled", False) and self.config.get("game_only_show", False)
+                and self._foreground_game == "")
+
+    def _trigger_show(self):
+        if not self._outside_linked_games():
+            self.show_crosshair()
+
+    def _trigger_hide(self):
+        if not self._outside_linked_games():
+            self.hide_crosshair()
+
+    def _trigger_toggle(self):
+        if not self._outside_linked_games():
+            self.toggle_crosshair()
+
+    def _on_foreground_check(self):
+        """定时检查前台窗口：独占全屏提示、准星跟随游戏所在显示器、按游戏切换预设。"""
+        try:
+            window = get_foreground_window()
+            if window is None:
+                return
+            self._check_exclusive_fullscreen(window)
+            if window.pid == os.getpid():
+                # 正在操作设置窗口：保持当前预设不变。离开设置窗口后重新判断一次是否在游戏中，
+                # 这样在设置里手动显示的准星，切到其他程序时仍会按"只在游戏中显示"隐藏
+                self._outside_checks = 0
+                if self._foreground_game == "":
+                    self._foreground_game = None
+                return
+            self._follow_game_screen(window)
+            self._update_game_profile(window.exe)
+        except Exception as e:
+            print(f"Error while checking foreground window: {e}")
+
+    def _update_game_profile(self, exe):
+        """根据前台程序进入或离开已关联的游戏。"""
+        if not self.config.get("game_profiles_enabled", False) or not exe or self._preset_switch_blocked():
+            return
+        preset_name = self.config["game_profiles"].get(exe)
+        if preset_name is not None:
+            self._outside_checks = 0
+            if exe != self._foreground_game:
+                self._enter_game(exe, preset_name)
+        elif self._foreground_game != "":
+            self._outside_checks += 1
+            if self._outside_checks >= LEAVE_GAME_CHECKS:
+                self._leave_games()
+
+    def _enter_game(self, exe, preset_name):
+        self._foreground_game = exe
+        current = self._current_preset_name()
+        if preset_name != current:
+            base = self._base_preset or current
+            if os.path.exists(self.get_config_path(preset_name)) and self._switch_preset(preset_name):
+                self._base_preset = base
+            else:
+                print(f"Preset linked to {exe} is not available: {preset_name}")
+
+        if self.config.get("game_only_show", False):
+            # 恢复准星在游戏中的默认状态："按住显示"平时隐藏，"按住隐藏"平时显示，
+            # 其余情况只恢复被自动隐藏的准星；用户自己隐藏的保持隐藏
+            mode = self.config.get("right_click_mode") if self.config.get("right_click_shortcut") else "click"
+            if mode == "hold_hide" or (mode == "click" and self._hidden_outside_games):
+                self.show_crosshair()
+            self._hidden_outside_games = False
+
+    def _leave_games(self):
+        self._foreground_game = ""
+        self._outside_checks = 0
+        if self.config.get("game_only_show", False) and self.is_shown:
+            self.hide_crosshair()
+            self._hidden_outside_games = True
+        self._restore_base_preset()
+
+    def _restore_base_preset(self):
+        """恢复自动切换之前使用的预设。"""
+        base, self._base_preset = self._base_preset, None
+        if base and base != self._current_preset_name() and os.path.exists(self.get_config_path(base)):
+            self._switch_preset(base)
+
+    def _reset_game_state(self):
+        """游戏关联设置改变：撤销自动切换和自动隐藏，等下一次检查时按新设置重新判断。"""
+        self._foreground_game = None
+        self._outside_checks = 0
+        if self._hidden_outside_games:
+            self.show_crosshair()
+        self._restore_base_preset()
+
+    def on_game_profiles_enabled_changed(self, state):
+        """按游戏自动切换预设选项改变"""
+        enabled = (state == Qt.CheckState.Checked.value)
+        self.config["game_profiles_enabled"] = enabled
+        self.game_profiles_button.setVisible(enabled)
+        self._reset_game_state()
+        self.save_app_state()
+
+    def open_game_profiles(self):
+        """打开游戏关联对话框"""
+        from game_profiles_dialog import GameProfilesDialog
+
+        dialog = GameProfilesDialog(self.config["game_profiles"], self.config["game_only_show"],
+                                    self.get_available_presets(), self._current_preset_name(), self.t, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.config["game_profiles"] = _normalize_game_profiles(dialog.profiles())
+            self.config["game_only_show"] = dialog.only_show_in_games()
+            self._reset_game_state()
+            self.save_app_state()
+
+    def _check_exclusive_fullscreen(self, window):
+        """检测独占全屏：准星无法显示在独占全屏的画面上，退出后提示用户改用无边框窗口。"""
+        if window.is_fullscreen and window.pid != os.getpid() and is_exclusive_fullscreen_active():
+            # 用户主动隐藏了准星时不提示；"按住显示"平时就是隐藏的，仍需要提示
+            wants_crosshair = self.is_shown or (self.config.get("right_click_shortcut", False)
+                                                and self.config.get("right_click_mode") == "hold_show")
+            if window.exe and wants_crosshair and window.exe not in self._exclusive_notified:
+                self._exclusive_pending = window.exe
+        elif self._exclusive_pending:
+            exe, self._exclusive_pending = self._exclusive_pending, None
+            self._exclusive_notified.add(exe)  # 每个程序每次运行只提示一次
+            self._exclusive_notice_exe = exe
+            self._refresh_exclusive_notice()
+            if self.tray_icon is not None:
+                silent_ui.tray_message(self.tray_icon, self.t("tray_title"), self.notice_label.text())
+
+    def _refresh_exclusive_notice(self):
+        """按当前语言刷新设置窗口中的独占全屏提示。"""
+        if self._exclusive_notice_exe:
+            self.notice_label.setText(self.format_text("exclusive_fullscreen_hint", exe=self._exclusive_notice_exe))
+            self.notice_label.setVisible(True)
+
+    def _selected_screen(self):
+        """按设置返回准星应显示的屏幕；指定的显示器未连接时使用主显示器。"""
+        setting = self.config.get("monitor", MONITOR_PRIMARY)
+        screens = QGuiApplication.screens()
+        if setting == MONITOR_FOLLOW and self.overlay_window is not None:
+            # 保持在当前屏幕，等检测到游戏后再移动
+            for screen in screens:
+                if screen is self.overlay_window.target_screen():
+                    return screen
+        elif setting.startswith(MONITOR_SCREEN_PREFIX):
+            for screen_id, screen in screen_ids(screens):
+                if MONITOR_SCREEN_PREFIX + screen_id == setting:
+                    return screen
+        return QGuiApplication.primaryScreen()
+
+    def _follow_game_screen(self, window):
+        """"跟随游戏"：把准星移到全屏游戏或已关联游戏所在的显示器。"""
+        if (self.config.get("monitor") != MONITOR_FOLLOW or self.overlay_window is None
+                or self.overlay_window.is_drag_mode or window.exe == SHELL_PROGRAM):
+            return
+        if not window.is_fullscreen and window.exe not in self.config["game_profiles"]:
+            return
+        for screen in QGuiApplication.screens():
+            # Qt 中屏幕左上角的坐标与系统的物理坐标一致（只有尺寸按缩放比例换算）
+            if (screen.geometry().x(), screen.geometry().y()) == window.monitor_pos:
+                self.overlay_window.set_target_screen(screen)
+                return
+
+    def _refresh_monitor_combo(self):
+        """重新填充显示器下拉框（语言或显示器变化时），保持当前选中项。"""
+        setting = self.config.get("monitor", MONITOR_PRIMARY)
+        self.monitor_combo.blockSignals(True)
+        try:
+            self.monitor_combo.clear()
+            self.monitor_combo.addItem(self.t("monitor_primary"), MONITOR_PRIMARY)
+            self.monitor_combo.addItem(self.t("monitor_follow"), MONITOR_FOLLOW)
+            for number, (screen_id, screen) in enumerate(screen_ids(QGuiApplication.screens()), 1):
+                ratio = screen.devicePixelRatio()
+                size = f"{round(screen.size().width() * ratio)}×{round(screen.size().height() * ratio)}"
+                self.monitor_combo.addItem(f"{number}: {screen.name()} ({size})", MONITOR_SCREEN_PREFIX + screen_id)
+            if self.monitor_combo.findData(setting) < 0:
+                # 指定的显示器没有连接：保留这个选项，重新接上后自动恢复
+                name = setting[len(MONITOR_SCREEN_PREFIX):].split("|")[0]
+                self.monitor_combo.addItem(self.format_text("monitor_disconnected", name=name), setting)
+            self.monitor_combo.setCurrentIndex(self.monitor_combo.findData(setting))
+        finally:
+            self.monitor_combo.blockSignals(False)
+
+    def on_monitor_changed(self, index):
+        """显示器选项改变"""
+        self.config["monitor"] = self.monitor_combo.currentData()
+        self.save_app_state()
+        if self.overlay_window is not None:
+            self.overlay_window.set_target_screen(self._selected_screen())
+
+    def _on_screens_changed(self, *_args):
+        """显示器接入、拔出或主显示器改变：刷新选项，并重新确定准星所在的屏幕。"""
+        self._refresh_monitor_combo()
+        if self.overlay_window is not None:
+            self.overlay_window.set_target_screen(self._selected_screen())
 
     def _sync_trigger_hook(self):
         """按当前配置注册或注销"按键切换准星"使用的全局钩子（鼠标钩子 / 手柄轮询）。"""
@@ -1883,13 +2359,13 @@ class ConfigUI(QMainWindow):
         if result == QDialog.Accepted:
             self.update_crosshair()
     
-    def set_hotkey(self):
-        """设置快捷键"""
+    def _ask_hotkey(self, title, current):
+        """弹出对话框让用户按下快捷键，返回快捷键字符串（可能为空）；取消时返回 None。"""
         from PySide6.QtWidgets import QKeySequenceEdit, QDialog, QVBoxLayout, QLabel, QPushButton
         
         # 创建自定义对话框
         dialog = QDialog(self)
-        dialog.setWindowTitle(self.t("hotkey"))
+        dialog.setWindowTitle(title.rstrip(":："))
         dialog.setModal(True)
         
         # 创建布局
@@ -1901,7 +2377,7 @@ class ConfigUI(QMainWindow):
         
         # 添加快捷键编辑器
         key_edit = QKeySequenceEdit()
-        key_edit.setKeySequence(QKeySequence(self.config.get("hotkey", "")))
+        key_edit.setKeySequence(QKeySequence(current))
         layout.addWidget(key_edit)
         
         # 添加确认按钮
@@ -1919,20 +2395,41 @@ class ConfigUI(QMainWindow):
         
         # 显示对话框
         if dialog.exec() == QDialog.Accepted:
-            key_sequence = key_edit.keySequence()
-            self.config["hotkey"] = key_sequence.toString()
-            self.hotkey_button.setText(key_sequence.toString() if key_sequence.toString() else self.t("hotkey_undefined"))
-            self.setup_hotkey_shortcut()
-            # 只保存快捷键，不顺带写入其它尚未保存的改动
-            self._persist_preset_keys("hotkey")
+            return key_edit.keySequence().toString()
+        return None
+
+    def set_hotkey(self):
+        """设置显示/隐藏准星的快捷键（保存在当前预设中）"""
+        hotkey = self._ask_hotkey(self.t("hotkey"), self.config.get("hotkey", ""))
+        if hotkey is not None:
+            self._apply_hotkey(hotkey)
 
     def clear_hotkey(self):
         """清除快捷键"""
-        self.config["hotkey"] = ""
-        self.hotkey_button.setText(self.t("hotkey_undefined"))
-        self.unregister_global_hotkey()
-        self._clear_hotkey_error()
+        self._apply_hotkey("")
+
+    def _apply_hotkey(self, hotkey):
+        self.config["hotkey"] = hotkey
+        self.hotkey_button.setText(hotkey or self.t("hotkey_undefined"))
+        self.setup_hotkey_shortcut()
+        # 只保存快捷键，不顺带写入其它尚未保存的改动
         self._persist_preset_keys("hotkey")
+
+    def set_next_preset_hotkey(self):
+        """设置切换预设的快捷键（全局设置，切换预设时保持不变）"""
+        hotkey = self._ask_hotkey(self.t("next_preset"), self.config.get("next_preset_hotkey", ""))
+        if hotkey is not None:
+            self._apply_next_preset_hotkey(hotkey)
+
+    def clear_next_preset_hotkey(self):
+        """清除切换预设的快捷键"""
+        self._apply_next_preset_hotkey("")
+
+    def _apply_next_preset_hotkey(self, hotkey):
+        self.config["next_preset_hotkey"] = hotkey
+        self.next_preset_button.setText(hotkey or self.t("hotkey_undefined"))
+        self.setup_hotkey_shortcut()
+        self.save_app_state()
 
     def _show_hotkey_error(self, hotkey_str):
         """在界面上提示快捷键注册失败（以前只 print，打包后用户完全看不到）。"""
@@ -1946,17 +2443,28 @@ class ConfigUI(QMainWindow):
         self._hotkey_error_text = ""
 
     def setup_hotkey_shortcut(self):
-        """设置全局快捷键（使用Windows API）"""
-        try:
-            # 先注销旧的快捷键
-            self.unregister_global_hotkey()
-
-            hotkey_str = self.config.get("hotkey", "")
+        """按当前配置重新注册全部全局快捷键（使用Windows API）"""
+        self.unregister_global_hotkey()
+        failed = []
+        for hotkey_id, config_key in HOTKEY_CONFIG_KEYS.items():
+            hotkey_str = self.config.get(config_key, "")
             key_sequence = QKeySequence(hotkey_str) if hotkey_str else QKeySequence()
             if key_sequence.isEmpty():
-                self._clear_hotkey_error()
-                return
+                continue
+            if self._register_global_hotkey(hotkey_id, key_sequence):
+                print(f"Global hotkey registered: {hotkey_str}")
+            else:
+                # 按键不受支持，或已被其他程序（或另一个快捷键）占用
+                failed.append(hotkey_str)
+                print(f"Failed to register global hotkey: {hotkey_str}")
+        if failed:
+            self._show_hotkey_error(" / ".join(failed))
+        else:
+            self._clear_hotkey_error()
 
+    def _register_global_hotkey(self, hotkey_id, key_sequence):
+        """注册一个全局快捷键，成功返回 True。"""
+        try:
             # 解析快捷键：只取第一个按键组合
             key_combo = key_sequence[0]
             key_modifiers = key_combo.keyboardModifiers()
@@ -1971,25 +2479,19 @@ class ConfigUI(QMainWindow):
                 modifiers |= MOD_WIN
 
             key_code = _qt_key_to_vk(key_combo.key())
-            hwnd = int(self.winId())
-            if key_code and ctypes.windll.user32.RegisterHotKey(hwnd, self.global_hotkey_id, modifiers, key_code):
-                self.hotkey_registered = True
-                self._clear_hotkey_error()
-                print(f"Global hotkey registered: {hotkey_str}")
-            else:
-                # 按键不受支持，或已被其他程序占用
-                self._show_hotkey_error(hotkey_str)
-                print(f"Failed to register global hotkey: {hotkey_str}")
+            if key_code and ctypes.windll.user32.RegisterHotKey(int(self.winId()), hotkey_id, modifiers, key_code):
+                self._registered_hotkeys.add(hotkey_id)
+                return True
         except Exception as e:
             print(f"Error while setting up global hotkey: {e}")
+        return False
     
     def unregister_global_hotkey(self):
-        """注销全局快捷键"""
+        """注销全部全局快捷键"""
         try:
-            if self.hotkey_registered:
-                hwnd = int(self.winId())
-                ctypes.windll.user32.UnregisterHotKey(hwnd, self.global_hotkey_id)
-                self.hotkey_registered = False
+            for hotkey_id in self._registered_hotkeys:
+                ctypes.windll.user32.UnregisterHotKey(int(self.winId()), hotkey_id)
+            self._registered_hotkeys.clear()
         except Exception as e:
             print(f"注销全局快捷键出错: {e}")
     
@@ -1997,9 +2499,11 @@ class ConfigUI(QMainWindow):
         """处理原生Windows事件（用于全局快捷键）"""
         if eventType == "windows_generic_MSG":
             msg = ctypes.wintypes.MSG.from_address(message.__int__())
-            if msg.message == WM_HOTKEY and msg.wParam == self.global_hotkey_id:
-                # 触发快捷键
-                self.toggle_crosshair()
+            if msg.message == WM_HOTKEY and msg.wParam in self._registered_hotkeys:
+                if msg.wParam == HOTKEY_NEXT_PRESET:
+                    self.cycle_preset()
+                else:
+                    self.toggle_crosshair()
                 return True, 0
             if self._show_window_message and msg.message == self._show_window_message:
                 # 用户再次启动了程序：显示已运行实例的设置窗口（包括已隐藏到托盘的情况）
@@ -2049,12 +2553,7 @@ class ConfigUI(QMainWindow):
         if self.tray_icon is None or self._tray_hint_shown:
             return
         self._tray_hint_shown = True
-        self.tray_icon.showMessage(
-            self.t("tray_title"),
-            self.t("tray_minimized_msg"),
-            QSystemTrayIcon.MessageIcon.Information,
-            3000
-        )
+        silent_ui.tray_message(self.tray_icon, self.t("tray_title"), self.t("tray_minimized_msg"))
 
     def _remove_tray_icon(self):
         """移除并释放托盘图标。"""
@@ -2172,6 +2671,7 @@ class ConfigUI(QMainWindow):
     
     def quit_application(self):
         """退出应用程序"""
+        self._foreground_timer.stop()
         self.save_app_state()
         self.unregister_global_hotkey()
         if self.overlay_window:
@@ -2191,6 +2691,7 @@ class ConfigUI(QMainWindow):
             self.show_tray_hint()
         else:
             # 正常关闭
+            self._foreground_timer.stop()
             self.save_app_state()
             self.unregister_global_hotkey()
             if self.overlay_window:
@@ -2236,7 +2737,7 @@ class ConfigUI(QMainWindow):
             self.enable_border_checkbox, self.language_combo, self.control_opacity_slider,
             self.right_click_checkbox, self.right_click_mode_combo, self.trigger_button_combo,
             self.minimize_to_tray_checkbox, self.start_to_tray_checkbox, self.auto_topmost_checkbox,
-            self.theme_combo, self.bg_opacity_slider,
+            self.theme_combo, self.bg_opacity_slider, self.game_profiles_checkbox,
         ]
         for widget in blocked_widgets:
             widget.blockSignals(True)
@@ -2304,6 +2805,16 @@ class ConfigUI(QMainWindow):
             self.auto_topmost_checkbox.setText(self.t("auto_topmost_on_fullscreen"))
             self.auto_topmost_checkbox.setToolTip(self.t("auto_topmost_hint"))
             self.auto_topmost_checkbox.setChecked(self.config.get("auto_topmost_on_fullscreen", False))
+            self.game_profiles_checkbox.setText(self.t("game_auto_switch"))
+            self.game_profiles_checkbox.setToolTip(self.t("game_auto_switch_hint"))
+            self.game_profiles_checkbox.setChecked(self.config.get("game_profiles_enabled", False))
+            self.game_profiles_button.setText(self.t("game_profiles_button"))
+            self.copy_share_code_button.setText(self.t("copy_share_code"))
+            self.import_share_code_button.setText(self.t("import_share_code"))
+            self.monitor_label.setText(self.t("monitor"))
+            self.monitor_combo.setToolTip(self.t("monitor_hint"))
+            self._refresh_monitor_combo()
+            self._refresh_exclusive_notice()
             self.border_settings_button.setText(self.t("border_settings"))
             self.warning_label.setText(self.t("right_click_warning"))
             # 更新界面背景展开框文本
@@ -2345,7 +2856,7 @@ class ConfigUI(QMainWindow):
             
             # 更新透明度
             opacity = float(self.config.get("opacity", 0.8))
-            self.opacity_slider.setValue(int(opacity * 100))
+            self.opacity_slider.setValue(round(opacity * 100))  # 用 round：0.57 * 100 = 56.99…
             self.opacity_entry.setText(str(opacity))
             
             # 更新颜色
@@ -2371,6 +2882,10 @@ class ConfigUI(QMainWindow):
             hotkey = self.config.get("hotkey", "")
             self.hotkey_label.setText(self.t("hotkey"))
             self.hotkey_button.setText(hotkey if hotkey else self.t("hotkey_undefined"))
+            self.next_preset_label.setText(self.t("next_preset"))
+            self.next_preset_button.setText(self.config.get("next_preset_hotkey") or self.t("hotkey_undefined"))
+            self.next_preset_button.setToolTip(self.t("next_preset_hint"))
+            self.clear_next_preset_button.setText(self.t("clear_hotkey"))
 
             # 更新位置、保存按钮与主题相关文本
             self.position_label.setText(self.t("position"))
@@ -2393,7 +2908,7 @@ class ConfigUI(QMainWindow):
             # 更新自定义图片设置
             self.image_path_entry.setText(self.config.get("custom_image_path", ""))
             image_scale = self.config.get("custom_image_scale", 1.0)
-            self.image_scale_slider.setValue(int(image_scale * 100))
+            self.image_scale_slider.setValue(round(image_scale * 100))
             self.image_scale_entry.setText(str(image_scale))
             self.update_image_preview()
 
@@ -2459,7 +2974,7 @@ class ConfigUI(QMainWindow):
         if self.config["theme"] == "custom":
             # 如果还没有背景图，提示用户选择
             if not self.config.get("ui_bg_image") or not os.path.exists(self.config["ui_bg_image"]):
-                QMessageBox.information(self, self.t("ui_background"), self.t("select_bg_image"))
+                silent_ui.information(self, self.t("ui_background"), self.t("select_bg_image"))
         self.apply_theme()
 
     def on_bg_toggle(self, checked):

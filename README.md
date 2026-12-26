@@ -15,9 +15,13 @@ Mainly for games without a built-in crosshair, or for players who want to custom
 - **Border/outline**: add an outline around the crosshair for better visibility on light backgrounds
 - **Custom image**: import your own crosshair image with scale and opacity control
 - **Preset management**: save multiple configs and switch between them; stored in `%APPDATA%/CrosshairApp/`
-- **Global hotkey**: register a global hotkey to toggle crosshair visibility in-game
+- **Per-game presets** (optional): link a preset to a game and it is applied while the game is in the foreground, then the previous preset comes back when you leave; you can also show the crosshair only in linked games
+- **Share codes**: turn the crosshair's look into a short text that others can paste to import as a new preset. Codes don't include the position or hotkeys, and custom image crosshairs can't be shared
+- **Global hotkeys**: toggle crosshair visibility in-game, and optionally set a second hotkey to cycle through presets
 - **Button toggle crosshair** (optional): besides right-click, you can also trigger it with mouse side buttons 1/2 (back/forward) or a gamepad button (A/B/X/Y, LB/RB, LT/RT, Back/Start, L3/R3, D-pad) — click-to-toggle, hold-to-show, or hold-to-hide, your choice. Note: mouse buttons use a global hook and respond to clicks anywhere, so enable only when needed
-- **Auto topmost on fullscreen** (optional): when the foreground switches to a fullscreen window (e.g. a borderless-fullscreen game), the crosshair is automatically brought back to the top via `SetWindowPos`, so you don't have to reset it manually. Note: does not work for D3D exclusive fullscreen (that's hardware-level display takeover)
+- **Auto topmost on fullscreen** (optional): when a fullscreen window in the foreground (e.g. a borderless-fullscreen game) covers the crosshair, it is automatically brought back to the top. Note: does not work for D3D exclusive fullscreen (that's hardware-level display takeover)
+- **Exclusive fullscreen hint**: if a game appears to use exclusive fullscreen, the app suggests switching to borderless windowed mode after you leave it
+- **Multiple monitors**: keep the crosshair on the primary monitor or a specific one, or let it follow the monitor your game is on
 - **System tray**: can minimize to the tray and run in the background, and can also start directly in the tray on launch
 - **Single instance**: launching the app again brings up the running window instead of starting a second copy
 - **Bilingual UI**: Chinese / English; the "Auto" theme follows the system light/dark setting
@@ -51,6 +55,8 @@ Don't want to install Python? Download the prebuilt exe from [Releases](https://
 3. To move it, click "Drag Mode" and drag the dashed box around the crosshair, or nudge it with the arrow keys (hold Shift for 10 px steps); then click back to "Normal Mode" or press Enter/Esc — the position is saved automatically
 4. Remember to click "Save Current Config", or save it as a new preset
 5. To toggle visibility in-game, set a global hotkey
+6. To use different crosshairs in different games, check "Auto-switch preset per game", click "Link Games...", pick the game from the running programs, and choose its preset
+7. To share a crosshair, click "Copy Share Code"; to use someone else's, copy their code and click "Import Share Code"
 
 ## Project Structure
 
@@ -60,6 +66,10 @@ Crosshair/
 ├── config_ui_pyside6.py        # Main UI (config window)
 ├── overlay_window_pyside6.py   # Overlay (crosshair window, mouse hook, gamepad polling)
 ├── crosshair_render.py         # Crosshair geometry (pixel-aligned shapes and borders)
+├── window_utils.py             # Window detection (foreground program, fullscreen, z-order)
+├── game_profiles_dialog.py     # Link Games dialog
+├── share_code.py               # Share code encoding and decoding
+├── silent_ui.py                # Dialogs and tray notifications without system sounds
 ├── single_instance.py          # Single-instance support
 ├── theme.py                    # Themes (system light/dark detection, style sheets)
 ├── background_dialog.py        # UI background image crop dialog
@@ -75,15 +85,15 @@ Two key pieces:
 
 **1. Click-through**: a combination of PySide6 window flags — frameless, stay-on-top, tool window, plus `Qt.WindowTransparentForInput`. The window is visible but doesn't receive mouse events, so clicks pass straight through to the game underneath.
 
-**2. Rendering**: a fullscreen transparent window that repaints only when a setting or the position changes, so it uses almost no CPU while idle. Shapes are snapped to device pixels before QPainter fills them, so edges stay crisp at 100%/125%/150% display scaling.
+**2. Rendering**: a transparent window covering the selected monitor that repaints only when a setting or the position changes, so it uses almost no CPU while idle. Shapes are snapped to device pixels before QPainter fills them, so edges stay crisp at 100%/125%/150% display scaling. The window is 1 pixel shorter than the screen: if it covered the screen completely, Windows would assume a fullscreen app is running and suppress notifications.
 
 Earlier experiments tried Tkinter, PyGame, the Win32 API, and PyQt5 before settling on PySide6 — mainly because its `WindowTransparentForInput` is native and the most reliable for click-through, with good rendering quality.
 
-The global hotkey uses Windows `RegisterHotKey`. Mouse buttons (right-click/side buttons) use a low-level mouse hook (`WH_MOUSE_LL`) installed via `SetWindowsHookEx`; the hook runs on its own thread, so a busy UI never slows down the system mouse. Gamepad buttons are detected by polling `XInputGetState` for press/release edges. Auto topmost on fullscreen uses `SetWindowPos` with `HWND_TOPMOST`. Single-instance support uses a named mutex; a second launch broadcasts a message that brings the running window to the front.
+The global hotkey uses Windows `RegisterHotKey`. Mouse buttons (right-click/side buttons) use a low-level mouse hook (`WH_MOUSE_LL`) installed via `SetWindowsHookEx`; the hook runs on its own thread, so a busy UI never slows down the system mouse. Gamepad buttons are detected by polling `XInputGetState` for press/release edges. Auto topmost checks every 0.5 seconds whether a fullscreen foreground window covers the crosshair, and only then raises it again using `SetWindowPos` with `HWND_TOPMOST`. Per-game presets work by periodically reading the file name of the program that owns the foreground window; nothing is injected into the game and its memory is never read. Single-instance support uses a named mutex; a second launch broadcasts a message that brings the running window to the front.
 
 ## Config Files
 
-Configs are stored under `%APPDATA%/CrosshairApp/`, one JSON file per preset, holding only crosshair settings. Global settings (tray, theme, background, etc.) live separately in `app_state.json`, so switching presets doesn't affect them. The default preset is `default.json`. You can create, load, save, and delete presets in the UI, and you can also change the storage directory. The packaged build writes its log to `app.log` in the same folder.
+Configs are stored under `%APPDATA%/CrosshairApp/`, one JSON file per preset, holding only crosshair settings. Global settings (tray, theme, background, linked games, monitor, preset-cycling hotkey, etc.) live separately in `app_state.json`, so switching presets doesn't affect them. The default preset is `default.json`. You can create, load, save, and delete presets in the UI, and you can also change the storage directory. The packaged build writes its log to `app.log` in the same folder.
 
 ## Build
 
@@ -96,6 +106,12 @@ This script packages the app into a single-file exe with PyInstaller and strips 
 ## Version History
 
 ### v4.0.0
+- **Per-game presets**: a linked game's preset is applied while the game is in the foreground and the previous one is restored about 1 second after you leave; optionally show the crosshair only in linked games
+- **Preset-cycling hotkey**: press it to move to the next preset; damaged presets are skipped. Unsaved changes are kept in memory when a preset is switched automatically or by hotkey, and are back when you return to it (they are lost when the app exits)
+- **Multiple monitors**: choose the primary monitor, a specific one, or follow the game; if the chosen monitor is disconnected, the crosshair moves to the primary one until it's back
+- **Share codes**: copy and import a crosshair's look in one click; importing always creates a new preset and never overwrites an existing one
+- **Exclusive fullscreen hint**: if a game appears to use exclusive fullscreen, the app suggests borderless windowed mode after you leave it, once per game per run
+- **No more system sounds**: dialogs and tray notifications no longer play Windows sounds
 - **Rewritten crosshair rendering**: shapes are aligned to device pixels, so edges stay crisp at any display scaling; the cross center is no longer brighter than the arms and the border no longer shows through; square and dot sizes now match the setting exactly (previously 1-2 px larger)
 - **Performance**: no more fullscreen repaint every 50ms — the overlay repaints only when needed; custom images are cached after scaling; gamepad detection slows down when no controller is connected
 - **Mouse hook moved to its own thread**: a busy UI no longer slows down the system mouse; right-clicking inside the overlay no longer toggles twice
@@ -106,7 +122,7 @@ This script packages the app into a single-file exe with PyInstaller and strips 
 - **Hotkeys**: more keys supported (F1-F24, arrows, Home/End, ...) plus Win-key combos; holding the key no longer toggles repeatedly; a registration failure (e.g. the key is taken by another app) is now reported
 - **UI**: the window height adapts to the screen, the content scrolls and the window can be made taller; English UI uses Segoe UI; the "Auto" theme follows system light/dark changes live; the color button shows the color value; "Browse..." button for the config folder
 - **Packaging**: exe shrinks from 48 MB to about 22 MB and starts faster; UPX is no longer used by default, reducing antivirus false positives; the packaged build logs to `%APPDATA%/CrosshairApp/app.log`
-- Fixes: `app_state` showing up in the preset list; presets with invalid file names; the config path box applying changes on every keystroke and forgetting a changed folder after restart; tray tooltip not updating with the visibility state; Cancel in the border dialog not reverting the color; crosshair stuck when the gamepad is unplugged while a button is held; crashes on startup from a damaged config or wrong field types (values are now corrected automatically and files are written atomically); changing language or centering also writing unsaved changes to disk
+- Fixes: `app_state` showing up in the preset list; presets with invalid file names; the config path box applying changes on every keystroke and forgetting a changed folder after restart; tray tooltip not updating with the visibility state; Cancel in the border dialog not reverting the color; crosshair stuck when the gamepad is unplugged while a button is held; crashes on startup from a damaged config or wrong field types (values are now corrected automatically and files are written atomically); changing language or centering also writing unsaved changes to disk; auto topmost on fullscreen never actually worked; Windows assumed a fullscreen app was running while the crosshair was shown and suppressed notifications; opacity or image scale values such as 0.57 dropped by 0.01 when a loaded preset was edited and saved; creating a preset whose name differed only in case (e.g. `Default`) overwrote the existing one
 - Note: the position format has changed and older versions can't read the new configs; back up `%APPDATA%/CrosshairApp/` before going back to an older version
 
 ### v3.2.0
